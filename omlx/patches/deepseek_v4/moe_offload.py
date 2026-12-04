@@ -234,8 +234,13 @@ class _SlotCache(ExpertCache):
                 lin.global_scale = slots
 
     def _set_global_scale(self, expert: int, slot: int) -> None:
+        if not self.global_scales:
+            return
+        # mlx: a slot write chains onto the table until a read evaluates it
+        # (upstream #5691), so rewrite the whole table from slot_expert.
+        rows = mx.array(np.maximum(self.slot_expert, 0))
         for proj, scales in self.global_scales.items():
-            self._global_scale_slots[proj][slot] = scales[expert]
+            self._global_scale_slots[proj][:] = scales[rows]
 
     def _install(self, expert: int, payload=None, protected=frozenset()) -> int:
         slot = super()._install(expert, payload, protected)

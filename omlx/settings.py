@@ -1041,6 +1041,8 @@ class IntegrationSettings:
     splash_ssd_cache_gb: float | None = None  # None = oMLX's SSD cache size
     splash_ane_prefill: bool = True
     splash_max_concurrent_requests: int | None = None  # None = Splash's default
+    transformers_engine_enabled: bool = False
+    latest_transformers_enabled: bool = False
 
     def to_dict(self) -> dict[str, Any]:
         """Convert to dictionary."""
@@ -1075,6 +1077,8 @@ class IntegrationSettings:
             "splash_ssd_cache_gb": self.splash_ssd_cache_gb,
             "splash_ane_prefill": self.splash_ane_prefill,
             "splash_max_concurrent_requests": self.splash_max_concurrent_requests,
+            "transformers_engine_enabled": self.transformers_engine_enabled,
+            "latest_transformers_enabled": self.latest_transformers_enabled,
         }
 
     @classmethod
@@ -1119,7 +1123,31 @@ class IntegrationSettings:
             splash_ssd_cache_gb=data.get("splash_ssd_cache_gb"),
             splash_ane_prefill=data.get("splash_ane_prefill", True),
             splash_max_concurrent_requests=data.get("splash_max_concurrent_requests"),
+            transformers_engine_enabled=data.get("transformers_engine_enabled", False),
+            latest_transformers_enabled=data.get("latest_transformers_enabled", False),
         )
+
+
+_CREDENTIAL_SECTIONS = frozenset({"auth", "network", "huggingface", "modelscope"})
+
+
+def _describe_setting_changes(
+    before: dict[str, Any], after: dict[str, Any]
+) -> list[str]:
+    changes: list[str] = []
+    for section, values in after.items():
+        if not isinstance(values, dict):
+            continue
+        previous = before[section]
+        for key, value in values.items():
+            old = previous.get(key)
+            if old == value:
+                continue
+            if section in _CREDENTIAL_SECTIONS:
+                changes.append(f"{section}.{key}: (value hidden)")
+            else:
+                changes.append(f"{section}.{key}: {old!r} -> {value!r}")
+    return changes
 
 
 @dataclass
@@ -1644,6 +1672,16 @@ class GlobalSettings:
         self.base_path.mkdir(parents=True, exist_ok=True)
         self._save_data(data)
 
+    def save_setting(
+        self, section: str, key: str, value: bool | int | float | str | None
+    ) -> None:
+        """Set and persist one saved value without persisting runtime overrides."""
+        setattr(getattr(self, section), key, value)
+        path = self.base_path / "settings.json"
+        data = json.loads(path.read_text(encoding="utf-8")) if path.exists() else {}
+        data.setdefault(section, {})[key] = value
+        self._save_data(data)
+
     def _save_data(self, data: dict[str, Any]) -> None:
         settings_file = self.base_path / "settings.json"
         # Write to a temp file and rename so a crash or a concurrent
@@ -1671,14 +1709,17 @@ class GlobalSettings:
             temp_file.unlink(missing_ok=True)
             raise
 
-    def save_cli_overrides(self, args: Any) -> None:
+    def save_cli_overrides(self, args: Any) -> list[str]:
         """Persist explicit non-secret CLI configuration without freezing env state."""
         persisted = type(self)(base_path=self.base_path)
         settings_file = self.base_path / "settings.json"
         if settings_file.exists():
             persisted._load_from_file(settings_file)
+        before = persisted.to_dict()
         persisted._apply_cli_overrides(args, include_api_key=False)
+        changes = _describe_setting_changes(before, persisted.to_dict())
         persisted.save()
+        return changes
 
     def ensure_directories(self) -> None:
         """Create necessary directories if they don't exist."""

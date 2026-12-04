@@ -68,6 +68,35 @@ def test_packed_resident_and_prefetched_rows_match(tmp_path, monkeypatch):
         resident.close()
 
 
+def test_prefetch_of_a_wide_verify_block_reads_the_rows_engram_asks_for(
+    tmp_path, monkeypatch
+):
+    disk = table(tmp_path)
+    prefetch = EngramPrefetch()
+    try:
+        ids = np.array([[[i % 5, (i + 1) % 5] for i in range(12)]])
+        assert storage.dedupe_tuple_ids(ids)[1] is not None
+        assert storage.dedupe_tuple_ids(ids, verify=True)[1] is None
+        original = disk._read_rows
+        threads = []
+
+        def read(rows):
+            threads.append(current_thread().name)
+            return original(rows)
+
+        monkeypatch.setattr(disk, "_read_rows", read)
+        with prefetch.forward():
+            prefetch.submit(disk, ids, verify=True)
+            actual = disk(mx.array(ids))
+        assert len(threads) == 1 and threads[0].startswith("v41-engram")
+        np.testing.assert_array_equal(
+            actual.astype(mx.float32), disk(mx.array(ids)).astype(mx.float32)
+        )
+    finally:
+        prefetch.close()
+        disk.close()
+
+
 def test_prefetch_drains_before_unmap(tmp_path, monkeypatch):
     disk = table(tmp_path)
     prefetch = EngramPrefetch()
@@ -130,7 +159,6 @@ def test_wide_affine_prefetch_keeps_rows_and_enforces_bound(
 
     monkeypatch.setattr(disk, "_read_rows", observe)
     try:
-        expected = read(unique_ids)
         with prefetch.forward():
             prefetch.submit(disk, ids)
             assert (prefetch._pending is not None) is admitted
@@ -138,12 +166,12 @@ def test_wide_affine_prefetch_keeps_rows_and_enforces_bound(
                 actual = prefetch._pending[1].result(timeout=10)
                 np.testing.assert_array_equal(disk._prefetched[0], unique_ids)
                 assert threads == ["v41-engram_0"]
+                expected = read(unique_ids)
+                for (got, got_dtype), (want, want_dtype) in zip(actual, expected):
+                    assert got_dtype == want_dtype
+                    np.testing.assert_array_equal(got, want)
             else:
                 assert threads == []
-                actual = disk._read_rows(unique_ids)
-            for (got, got_dtype), (want, want_dtype) in zip(actual, expected):
-                assert got_dtype == want_dtype
-                np.testing.assert_array_equal(got, want)
         assert prefetch._pending is None and disk._prefetched is None
     finally:
         prefetch.close()

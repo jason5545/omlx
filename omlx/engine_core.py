@@ -60,6 +60,9 @@ from .utils.metal_sync import clear_thread_streams
 
 logger = logging.getLogger(__name__)
 
+# mlx: the first head dim 72 or 80 attention call fixes its padding for the process
+mx.config.update("MLX_SDPA_PAD_HEAD_DIM", 1)
+
 # Text that shows a client nothing: whitespace and whole tags such as <think>
 # or <|channel|>. Decided on shape, so no model's tag names live here.
 _BLANK_TEXT = re.compile(r"(?:\s|<[^<>\s]*>)*")
@@ -203,6 +206,7 @@ def _raise_request_output_error(output: RequestOutput) -> None:
 
 
 _global_mlx_executor: concurrent.futures.ThreadPoolExecutor | None = None
+_global_torch_executor: concurrent.futures.ThreadPoolExecutor | None = None
 _engines_on_own_queues: "weakref.WeakSet[EngineCore]" = weakref.WeakSet()
 _warned_own_queues = False
 
@@ -289,6 +293,20 @@ def get_mlx_executor() -> concurrent.futures.ThreadPoolExecutor:
             thread_name_prefix="mlx-global",
         )
     return _global_mlx_executor
+
+
+def get_torch_executor() -> concurrent.futures.ThreadPoolExecutor:
+    """Get or create the process-wide PyTorch executor (lazy singleton).
+
+    Every Transformers engine runs its PyTorch work on this one thread.
+    """
+    global _global_torch_executor
+    if _global_torch_executor is None:
+        _global_torch_executor = concurrent.futures.ThreadPoolExecutor(
+            max_workers=1,
+            thread_name_prefix="torch-mps",
+        )
+    return _global_torch_executor
 
 
 def shutdown_mlx_executor() -> None:

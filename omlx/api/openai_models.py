@@ -520,6 +520,7 @@ class ChatCompletionResponse(BaseModel):
     model: str
     choices: List[ChatCompletionChoice]
     usage: Usage = Field(default_factory=Usage)
+    serving_model_id: Optional[str] = None
 
 
 # =============================================================================
@@ -561,6 +562,8 @@ class CompletionRequest(BaseModel):
     # OpenAI-compatible caller identifier
     user: Optional[str] = None
     gpu_power_limit_w: Optional[int] = Field(default=None, ge=2, le=1000)
+    logprobs: Optional[int] = None
+    echo: Optional[bool] = None
 
     @field_validator("stop", mode="before")
     @classmethod
