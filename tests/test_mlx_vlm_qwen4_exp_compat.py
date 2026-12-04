@@ -2722,9 +2722,8 @@ def _tiny_disk_ple_model(tmp_path):
     disk = DiskBackedShardedEmbedding(
         tmp_path,
         prefix,
-        num_embeddings=resident.shard_offsets[-1],
+        shard_sizes=resident.shard_sizes,
         dims=resident.dims,
-        num_shards=len(resident.shards),
     )
     ple.ple_embedding.ngram_embedding = disk
     return model, disk
@@ -2961,7 +2960,7 @@ def _disk_ple_files(tmp_path, *, shards, rows, dims, bits, files):
         weight_map.update({key: filename for key in tensors})
     (tmp_path / "model.safetensors.index.json").write_text(json.dumps({"weight_map": weight_map}), encoding="utf-8")
     table = mx.concatenate(dense_rows)
-    return DiskBackedShardedEmbedding(tmp_path, prefix, num_embeddings=shards * rows, dims=dims, num_shards=shards), table
+    return DiskBackedShardedEmbedding(tmp_path, prefix, shard_sizes=(rows,) * shards, dims=dims), table
 
 
 def test_ple_advise_rows_covers_straddling_pages(disk_ple_reader):
