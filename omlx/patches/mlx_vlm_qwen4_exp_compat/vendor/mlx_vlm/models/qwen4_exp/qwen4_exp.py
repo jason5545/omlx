@@ -41,6 +41,7 @@ _MLX_LM_PREFIXES = (
     ("lm_head.", "language_model.lm_head."),
 )
 _MLX_LM_NGRAM_TABLE_RE = re.compile(r"\.ngram_embedding\.(\d+)\.")
+_MLX_LM_NGRAM_SHARD_PATH_RE = re.compile(r"\.ngram_embedding\.shards\.(\d+)$")
 _PLE_ID_CONSTANTS = ("layer_multipliers", "ngram_heads_vocab_sizes", "ngram_heads_offsets")
 _RMSNORM_CENTER_ANCHOR_RE = re.compile(
     r"^language_model\.model\.layers\.\d+"
@@ -197,6 +198,26 @@ class Model(Qwen3_5Model):
         if get_mtp_runtime().enabled:
             self.mtp = Qwen4ExpMTPModule(config.text_config)
             self.language_model.bind_mtp_owner(self)
+
+    @staticmethod
+    def quantization_path_aliases(path: str) -> tuple[str, ...]:
+        """Checkpoint quantization keys for modules mlx-lm stores under another name.
+
+        mlx-lm's Qwen4 conversion keys per-module quantization by its own
+        layout: each block's injection rows live inside ``input_mix_weight_down``
+        and every n-gram table is ``ngram_embedding.<i>``. ``_from_mlx_lm_layout``
+        splits and renames those tensors, so without these aliases a
+        mixed-precision conversion falls back to the default bits for them and
+        the load fails on shape.
+        """
+        if path.startswith("language_model."):
+            path = path[len("language_model.") :]
+        if path.endswith(".block_inject_weight"):
+            return (path[: -len("block_inject_weight")] + "input_mix_weight_down",)
+        match = _MLX_LM_NGRAM_SHARD_PATH_RE.search(path)
+        if match:
+            return (path[: match.start()] + f".ngram_embedding.{match.group(1)}",)
+        return ()
 
     def sanitize(self, weights):
         weights = _from_mlx_lm_layout(self, weights)

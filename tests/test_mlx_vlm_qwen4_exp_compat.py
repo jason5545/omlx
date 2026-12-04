@@ -852,6 +852,46 @@ def _mlx_lm_layout(model, params):
     return saved
 
 
+def test_qwen4_mlx_lm_quantization_keys_cover_split_and_renamed_modules():
+    """mlx-lm mixed-precision configs key block injection and n-gram tables
+    by their stored names; the runtime modules must resolve to those entries."""
+    qwen4 = importlib.import_module("mlx_vlm.models.qwen4_exp")
+    model = qwen4.Model(_tiny_config())
+    eight = {"bits": 8, "group_size": 64, "mode": "affine"}
+    five = {"bits": 5, "group_size": 64, "mode": "affine"}
+    quantization = {
+        "group_size": 64,
+        "bits": 4,
+        "mode": "affine",
+        "model.layers.0.attn_hyper_connection.input_mix_weight_down": eight,
+        "model.layers.1.mlp_hyper_connection.input_mix_weight_down": eight,
+        "model.layers.2.ple.ple_embedding.ngram_embedding.3": five,
+    }
+
+    def resolve(path):
+        return vlm_utils._quantization_for_module_path(quantization, path, model)
+
+    assert (
+        resolve("language_model.model.layers.0.attn_hyper_connection.block_inject_weight")
+        == eight
+    )
+    assert (
+        resolve("language_model.model.layers.1.mlp_hyper_connection.block_inject_weight")
+        == eight
+    )
+    assert (
+        resolve("language_model.model.layers.2.ple.ple_embedding.ngram_embedding.shards.3")
+        == five
+    )
+    assert resolve("language_model.model.layers.0.self_attn.q_proj") is None
+    # A runtime-layout entry for the module itself still wins.
+    quantization["language_model.model.layers.0.attn_hyper_connection.block_inject_weight"] = five
+    assert (
+        resolve("language_model.model.layers.0.attn_hyper_connection.block_inject_weight")
+        == five
+    )
+
+
 @pytest.mark.parametrize("vision", [False, True])
 @pytest.mark.parametrize("mode", ["resident", "mmap"])
 def test_qwen4_mlx_lm_conversion_loads_like_the_runtime_layout(
