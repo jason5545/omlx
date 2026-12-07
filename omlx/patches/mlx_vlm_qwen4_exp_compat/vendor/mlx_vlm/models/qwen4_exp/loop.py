@@ -16,6 +16,22 @@ __all__ = [
 _EPS = 1e-6
 
 
+def _loop_matmul(x: mx.array, w_t: mx.array, *, row_exact: bool = False) -> mx.array:
+    """``x @ w_t``; with ``row_exact`` every row runs as its own one-row product.
+
+    A Lightning MTP verify forward carries several rows that must each equal
+    the one-row decode step bit for bit. A multi-row matmul picks other tiles
+    (other summation order) than the ``[1, 1, K]`` product a decode step runs,
+    so the verify window multiplies row by row instead.
+    """
+    if row_exact and x.ndim >= 2 and x.size // x.shape[-1] > 1:
+        lead = x.shape[:-1]
+        flat = x.reshape(-1, 1, x.shape[-1])
+        rows = [flat[r] @ w_t for r in range(flat.shape[0])]
+        return mx.concatenate(rows, axis=0).reshape(*lead, w_t.shape[-1])
+    return x @ w_t
+
+
 def _rms_match(src: mx.array, ref: mx.array, eps: float = _EPS) -> mx.array:
     """Match the last-axis RMS of `src` to `ref` in FP32."""
     src_rms = mx.sqrt(mx.mean(src * src, axis=-1, keepdims=True) + eps)
@@ -97,7 +113,12 @@ class LoopAdapter:
         return cls(weights, meta)
 
     def workspace_entry(
-        self, pass_idx: int, anchor: mx.array, s_prev: mx.array
+        self,
+        pass_idx: int,
+        anchor: mx.array,
+        s_prev: mx.array,
+        *,
+        row_exact: bool = False,
     ) -> mx.array:
         """Gated re-entry for extra pass `pass_idx` (1..T-1)."""
         w = self.weights
@@ -117,7 +138,11 @@ class LoopAdapter:
             [ns.reshape(*prefix, hc * d), na.reshape(*prefix, hc * d)], axis=-1
         )
         a_t = w["workspace_entry.entry_a_t"]
-        delta = (cat.astype(a_t.dtype) @ a_t) @ w["workspace_entry.entry_b_t"]
+        delta = _loop_matmul(
+            _loop_matmul(cat.astype(a_t.dtype), a_t, row_exact=row_exact),
+            w["workspace_entry.entry_b_t"],
+            row_exact=row_exact,
+        )
         delta = delta.astype(mx.float32).reshape(*prefix, hc, d)
 
         gs_tanh = w[f"pass.{pass_idx}.workspace_entry.gs_tanh"].astype(mx.float32)
@@ -129,7 +154,13 @@ class LoopAdapter:
         return out.reshape(*prefix, hc * d).astype(anchor.dtype)
 
     def mixer(
-        self, pass_idx: int, layer_idx: int, h: mx.array, m_prev: mx.array
+        self,
+        pass_idx: int,
+        layer_idx: int,
+        h: mx.array,
+        m_prev: mx.array,
+        *,
+        row_exact: bool = False,
     ) -> mx.array:
         """Cross-pass message blend before layer `layer_idx` on pass `pass_idx`."""
         if layer_idx not in self.mixer_layers:
@@ -140,9 +171,13 @@ class LoopAdapter:
         m4 = m_prev.astype(mx.float32).reshape(*prefix, hc, d)
         u = _rms_norm_one_plus(m4, w[f"mixer.{layer_idx}.norm.weight"])
         a_t = w[f"mixer.{layer_idx}.mix_a_t"]
-        delta = (u.reshape(*prefix, hc * d).astype(a_t.dtype) @ a_t) @ w[
-            f"mixer.{layer_idx}.mix_b_t"
-        ]
+        delta = _loop_matmul(
+            _loop_matmul(
+                u.reshape(*prefix, hc * d).astype(a_t.dtype), a_t, row_exact=row_exact
+            ),
+            w[f"mixer.{layer_idx}.mix_b_t"],
+            row_exact=row_exact,
+        )
         delta = delta.astype(mx.float32).reshape(*prefix, hc, d)
 
         x4 = h.astype(mx.float32).reshape(*prefix, hc, d)
@@ -157,24 +192,42 @@ class LoopAdapter:
         out = one_plus_dk * x4 + gamma * delta
         return out.reshape(*prefix, hc * d).astype(h.dtype)
 
-    def lora_delta(self, prefix: str, x: mx.array) -> mx.array | None:
+    def lora_delta(
+        self, prefix: str, x: mx.array, *, row_exact: bool = False
+    ) -> mx.array | None:
         """``(x @ a_t) @ b_eff_t`` for ``prefix``, or None when absent."""
         a = self.weights.get(f"{prefix}.a_t")
         b = self.weights.get(f"{prefix}.b_eff_t")
         if a is None or b is None:
             return None
-        delta = (x.astype(a.dtype) @ a) @ b
+        delta = _loop_matmul(
+            _loop_matmul(x.astype(a.dtype), a, row_exact=row_exact),
+            b,
+            row_exact=row_exact,
+        )
         return delta.astype(x.dtype)
 
     def core_lora(
-        self, pass_idx: int, layer_idx: int, sub: str, x: mx.array
+        self,
+        pass_idx: int,
+        layer_idx: int,
+        sub: str,
+        x: mx.array,
+        *,
+        row_exact: bool = False,
     ) -> mx.array | None:
         """Extra-pass Core LoRA for ``sub`` on layer ``layer_idx`` (pass >= 1)."""
-        return self.lora_delta(f"pass.{pass_idx}.layers.{layer_idx}.{sub}", x)
+        return self.lora_delta(
+            f"pass.{pass_idx}.layers.{layer_idx}.{sub}", x, row_exact=row_exact
+        )
 
-    def coda_lora(self, layer_idx: int, sub: str, x: mx.array) -> mx.array | None:
+    def coda_lora(
+        self, layer_idx: int, sub: str, x: mx.array, *, row_exact: bool = False
+    ) -> mx.array | None:
         """Coda LoRA for ``sub`` on layer ``layer_idx``."""
-        return self.lora_delta(f"coda.layers.{layer_idx}.{sub}", x)
+        return self.lora_delta(
+            f"coda.layers.{layer_idx}.{sub}", x, row_exact=row_exact
+        )
 
     def lora_sites(self, scope: str) -> dict[int, set[str]]:
         """``layer_idx -> {projection subkey, ...}`` carrying LoRAs in ``scope``.

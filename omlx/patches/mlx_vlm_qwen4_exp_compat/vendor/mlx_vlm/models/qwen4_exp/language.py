@@ -5698,6 +5698,11 @@ class Qwen4ExpDecoderLayer(nn.Module):
 _LOOP_LORA_SCOPE: ContextVar[Optional[tuple[str, int]]] = ContextVar(
     "qwen4_exp_loop_lora_scope", default=None
 )
+# True while a looped forward runs a row-exact verify window: the loop's own
+# products (LoRA sites included) then run one row at a time.
+_LOOP_ROW_EXACT: ContextVar[bool] = ContextVar(
+    "qwen4_exp_loop_row_exact", default=False
+)
 
 
 def _loop_lora_target(layer, sub: str):
@@ -5725,7 +5730,14 @@ class _LoopLoraProj(nn.Module):
         self.sub = sub
 
     def __call__(self, x, *args, **kwargs):
-        y = self.base(x, *args, **kwargs)
+        row_exact = _LOOP_ROW_EXACT.get()
+        if row_exact and not args and not kwargs:
+            # The wrapper hides the projection from the verify dispatch
+            # (``_target_verify_linear`` only recognises the Linear types), so
+            # route the base projection through it here.
+            y = _target_verify_linear(self.base, x)
+        else:
+            y = self.base(x, *args, **kwargs)
         scope = _LOOP_LORA_SCOPE.get()
         if scope is None or scope[0] != self.kind:
             return y
@@ -5733,9 +5745,13 @@ class _LoopLoraProj(nn.Module):
         if self.kind == "core":
             if pass_idx < 1:
                 return y
-            delta = self.adapter.core_lora(pass_idx, self.layer_idx, self.sub, x)
+            delta = self.adapter.core_lora(
+                pass_idx, self.layer_idx, self.sub, x, row_exact=row_exact
+            )
         else:
-            delta = self.adapter.coda_lora(self.layer_idx, self.sub, x)
+            delta = self.adapter.coda_lora(
+                self.layer_idx, self.sub, x, row_exact=row_exact
+            )
         return y if delta is None else y + delta
 
 
@@ -5825,6 +5841,7 @@ class Qwen4ExpModel(nn.Module):
         ssm_mask_override,
         eager,
         lora_scope=None,
+        gdn_sink=None,
     ):
         fa_cache = next(
             (c for layer, c in zip(layers, caches) if not layer.is_linear), None
@@ -5854,7 +5871,7 @@ class Qwen4ExpModel(nn.Module):
                     mask=layer_mask,
                     cache=layer_cache,
                     position_ids=position_ids,
-                    gdn_sink=None,
+                    gdn_sink=gdn_sink,
                     target_verify=target_verify,
                     write=None,
                     defer_write=False,
@@ -5883,14 +5900,7 @@ class Qwen4ExpModel(nn.Module):
         loop = self.loop
         cs, ce, T = loop.core_start, loop.core_end, loop.num_passes
         n_core = ce - cs
-        prelude, core, coda = (
-            self.layers[:cs],
-            self.layers[cs:ce],
-            self.layers[ce:],
-        )
-        n_cache = cs + T * n_core + len(coda)
-        if gdn_sink is not None:
-            raise ValueError("looped qwen4_exp does not support target verify")
+        n_cache = cs + T * n_core + len(self.layers) - ce
         if capture_layer_ids:
             raise ValueError("looped qwen4_exp does not support layer capture")
         if cache is None:
@@ -5899,7 +5909,7 @@ class Qwen4ExpModel(nn.Module):
             if len(cache) < n_cache:
                 raise ValueError(
                     f"loop cache has {len(cache)} slots, expected {n_cache} "
-                    f"(prelude {cs} + {T} x core {n_core} + coda {len(coda)})"
+                    f"(prelude {cs} + {T} x core {n_core} + coda {len(self.layers) - ce})"
                 )
             cache = cache[:n_cache]
         core_caches = [
@@ -5911,6 +5921,74 @@ class Qwen4ExpModel(nn.Module):
             self.embed_tokens(inputs) if inputs_embeds is None else inputs_embeds
         )
         hidden_states = mx.tile(hidden_states, (1, 1, self.args.hc_count))
+        # A Lightning MTP verify window (the caller armed the caches' speculation,
+        # so ``gdn_sink`` is a list) runs every layer on its row-exact verify
+        # path; the loop's own products then go row by row as well, so each row
+        # equals the one-row decode step and greedy output matches MTP off.
+        target_verify = gdn_sink is not None
+        row_exact = (
+            target_verify
+            and _row_exact_verify_armed()
+            and hidden_states.size // hidden_states.shape[-1] > 1
+        )
+        if inputs is not None:
+            for index in self._ple_layer_ids:
+                ple_embedding = self.layers[index]["ple"].ple_embedding
+                if index < cs:
+                    ple_embedding.schedule_host_inputs(inputs, cache[index])
+                elif index < ce:
+                    for p in range(T):
+                        ple_embedding.schedule_host_inputs(
+                            inputs, core_caches[p][index - cs]
+                        )
+                else:
+                    ple_embedding.schedule_host_inputs(
+                        inputs, coda_cache[index - ce]
+                    )
+        row_exact_token = _LOOP_ROW_EXACT.set(row_exact)
+        try:
+            return self._looped_body(
+                loop,
+                hidden_states,
+                inputs,
+                inputs_embeds,
+                mask,
+                cache,
+                core_caches,
+                coda_cache,
+                position_ids,
+                capture_layer_ids,
+                hidden_sink,
+                gdn_sink,
+                target_verify,
+                row_exact,
+            )
+        finally:
+            _LOOP_ROW_EXACT.reset(row_exact_token)
+
+    def _looped_body(
+        self,
+        loop,
+        hidden_states,
+        inputs,
+        inputs_embeds,
+        mask,
+        cache,
+        core_caches,
+        coda_cache,
+        position_ids,
+        capture_layer_ids,
+        hidden_sink,
+        gdn_sink,
+        target_verify,
+        row_exact,
+    ):
+        cs, ce, T = loop.core_start, loop.core_end, loop.num_passes
+        prelude, core, coda = (
+            self.layers[:cs],
+            self.layers[cs:ce],
+            self.layers[ce:],
+        )
         eager = (
             _EAGER_DISPATCH
             and hidden_states.shape[0] * hidden_states.shape[1]
@@ -5926,9 +6004,10 @@ class Qwen4ExpModel(nn.Module):
             cache[:cs],
             inputs,
             position_ids,
-            False,
+            target_verify,
             ssm_mask_override,
             eager,
+            gdn_sink=gdn_sink,
         )
         anchor = hidden_states
 
@@ -5938,13 +6017,14 @@ class Qwen4ExpModel(nn.Module):
             core_caches[0],
             inputs,
             position_ids,
-            False,
+            target_verify,
             ssm_mask_override,
             eager,
+            gdn_sink=gdn_sink,
         )
         s0 = m_prev
         for p in range(1, T):
-            out = loop.workspace_entry(p, anchor, m_prev)
+            out = loop.workspace_entry(p, anchor, m_prev, row_exact=row_exact)
             pass_caches = core_caches[p]
             fa_cache = next(
                 (c for l, c in zip(core, pass_caches) if not l.is_linear), None
@@ -5967,7 +6047,7 @@ class Qwen4ExpModel(nn.Module):
             for index, (layer, layer_cache) in enumerate(
                 zip(core, pass_caches)
             ):
-                out = loop.mixer(p, cs + index, out, m_prev)
+                out = loop.mixer(p, cs + index, out, m_prev, row_exact=row_exact)
                 layer_mask = ssm_mask if layer.is_linear else fa_mask
                 token = _LOOP_LORA_SCOPE.set(("core", p))
                 try:
@@ -5977,8 +6057,8 @@ class Qwen4ExpModel(nn.Module):
                         mask=layer_mask,
                         cache=layer_cache,
                         position_ids=position_ids,
-                        gdn_sink=None,
-                        target_verify=False,
+                        gdn_sink=gdn_sink,
+                        target_verify=target_verify,
                         write=None,
                         defer_write=False,
                     )
@@ -5999,10 +6079,11 @@ class Qwen4ExpModel(nn.Module):
             coda_cache,
             inputs,
             position_ids,
-            False,
+            target_verify,
             ssm_mask_override,
             eager,
             lora_scope=("coda", 0),
+            gdn_sink=gdn_sink,
         )
 
         if inputs_embeds is None and gdn_sink is None and not _MTP_ONE_ROW_STEP.get():
@@ -6024,7 +6105,7 @@ class Qwen4ExpModel(nn.Module):
             # mixer. Ordinary layer captures retain their mixed representation.
             hidden_sink.append(hidden_states)
 
-        return self.hyper_connection_mixer(hidden_states)
+        return self.hyper_connection_mixer(hidden_states, target_verify=target_verify)
 
     def __call__(
         self,

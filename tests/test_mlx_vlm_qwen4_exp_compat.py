@@ -3165,26 +3165,89 @@ def test_looped_qwen4_exp_expands_layers_and_zero_gate_is_identity(tmp_path):
     assert mx.array_equal(looped, base).item()
 
 
-def test_looped_qwen4_exp_rejects_verify_and_layer_capture(tmp_path):
+def test_looped_qwen4_exp_runs_verify_windows_on_the_verify_path(tmp_path, monkeypatch):
+    """A Lightning MTP verify window reaches every looped layer as target verify.
+
+    ``gdn_sink`` (``__call__`` sets it for an armed speculation cache) marks
+    the verify forward; the
+    prelude, every core pass and the coda must all take the row-exact verify
+    path, as the stock trunk does, so the rows equal one-row decode steps.
+    """
     language = _loop_language_model()
     trunk = language.model
     ids = mx.array([[1, 2, 3]])
 
     _loop_sidecar(tmp_path, hc=4, d=64, core=(2, 6), passes=2, mixer_layers=[3, 5])
     trunk.attach_loop(tmp_path)
-    caches = language.make_cache()
+    layer_type = type(trunk.layers[0])
+    original = layer_type.__call__
+    seen = []
 
-    with pytest.raises(ValueError, match="target verify"):
-        trunk(ids, cache=caches, gdn_sink=[])
+    def recording(self, *args, **kwargs):
+        seen.append((kwargs.get("target_verify"), kwargs.get("gdn_sink") is not None))
+        return original(self, *args, **kwargs)
+
+    monkeypatch.setattr(layer_type, "__call__", recording)
+    n_calls = 2 + 2 * 4 + 2  # prelude + 2 passes x core + coda
+
+    trunk(ids, cache=language.make_cache(), gdn_sink=[])
+    assert seen == [(True, True)] * n_calls
+
+    seen.clear()
+    trunk(ids, cache=language.make_cache())
+    assert seen == [(False, False)] * n_calls
+
     with pytest.raises(ValueError, match="layer capture"):
-        trunk(ids, cache=caches, capture_layer_ids=[3])
+        trunk(ids, cache=language.make_cache(), capture_layer_ids=[3])
 
-    # An armed speculation cache arms the same verify guard implicitly, so
-    # the looped path must refuse it rather than skip the check.
-    caches = language.make_cache()
-    caches[0]._speculation = {"length": 1, "records": {}}
-    with pytest.raises(ValueError, match="target verify"):
-        trunk(ids, cache=caches)
+
+def test_loop_adapter_row_exact_products_match_one_row_steps(tmp_path):
+    """Row-exact workspace entry, mixer and LoRA rows equal their one-row steps."""
+    from mlx_vlm.models.qwen4_exp.loop import LoopAdapter
+
+    hc, d, rows = 4, 64, 3
+    _loop_sidecar(
+        tmp_path, hc=hc, d=d, core=(2, 6), passes=3, mixer_layers=[3, 5], zero_gate=False
+    )
+    adapter = LoopAdapter.from_dir(tmp_path)
+    adapter.weights = {k: v.astype(mx.bfloat16) for k, v in adapter.weights.items()}
+    rank = 4
+    adapter.weights["pass.1.layers.3.mlp.shared_expert.up_proj.a_t"] = mx.random.normal(
+        (hc * d, rank)
+    ).astype(mx.bfloat16)
+    adapter.weights["pass.1.layers.3.mlp.shared_expert.up_proj.b_eff_t"] = mx.random.normal(
+        (rank, 32)
+    ).astype(mx.bfloat16)
+    anchor = mx.random.normal((1, rows, hc * d)).astype(mx.bfloat16)
+    s_prev = mx.random.normal((1, rows, hc * d)).astype(mx.bfloat16)
+
+    def per_row(fn):
+        return mx.concatenate([fn(r) for r in range(rows)], axis=1)
+
+    cases = [
+        (
+            lambda: adapter.workspace_entry(1, anchor, s_prev, row_exact=True),
+            lambda r: adapter.workspace_entry(
+                1, anchor[:, r : r + 1], s_prev[:, r : r + 1]
+            ),
+        ),
+        (
+            lambda: adapter.mixer(2, 3, anchor, s_prev, row_exact=True),
+            lambda r: adapter.mixer(2, 3, anchor[:, r : r + 1], s_prev[:, r : r + 1]),
+        ),
+        (
+            lambda: adapter.core_lora(
+                1, 3, "mlp.shared_expert.up_proj", anchor, row_exact=True
+            ),
+            lambda r: adapter.core_lora(
+                1, 3, "mlp.shared_expert.up_proj", anchor[:, r : r + 1]
+            ),
+        ),
+    ]
+    for window, step in cases:
+        got, want = window(), per_row(step)
+        mx.eval(got, want)
+        assert mx.array_equal(got, want).item()
 
 
 def _lora_meta(num_passes=3, core=(1, 3), hc=4, d=8):
