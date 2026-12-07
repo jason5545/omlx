@@ -18,6 +18,13 @@ upstream https://github.com/jundot/omlx.git
 
 `upstream` 的 push URL 應保持 disabled，避免誤推原作者 repo。
 
+## 模型目錄
+
+正式模型放在 `~/.lmstudio/models`（`~/.omlx/settings.json` 的 `model_dir`）。這只是一開始借用的資料夾名稱，LM Studio 已經刪掉很久，這台機器上沒有別的程式會讀它。放模型、加 sidecar、改模型檔時，不用顧慮 LM Studio 會看到重複模型或讀錯檔，也不要在回覆裡提醒這件事（Jason 2026-12-07 定）。
+
+- 模型 id 是資料夾名稱，`~/.omlx/model_settings.json` 用它當 key。改資料夾名稱等於換一個新模型，設定要跟著搬，外部客戶端用的 id 也會斷，所以能不改就不改。
+- 附加在模型上的東西（例如 Qwen4-Exp 的 loop sidecar `loop_adapter_mlx.json` 加 `loop_adapter_mlx.safetensors`）直接放進同一個模型資料夾，載入時會自動偵測。2026-12-07 起，`orcarouter/Qwen4-35B-A3B-abliterated-MLX-43GB` 就是這樣變成 loop 版（T=3）；要退回一般版，刪掉這兩個檔，再卸載模型。
+
 ## 本地 patch
 
 這個 fork 保留的本地改動、每一條的行為底線、合併 upstream 時要守的檔案，都在 [`PATCHES.md`](PATCHES.md)。改到那些檔案、新增本地 patch、或 upstream 吸收了某條修法時，同步更新 `PATCHES.md`，不要寫回這裡。
