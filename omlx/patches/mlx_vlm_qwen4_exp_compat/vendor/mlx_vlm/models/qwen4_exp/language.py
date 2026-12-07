@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import ctypes
 import json
 import logging
 import math
@@ -33,6 +34,7 @@ from omlx.patches.kv_roll import _roll_logical_prefix
 from omlx.patches.vlm_batch_kv_capacity import _ladder_capacity, install_capacity_methods
 from omlx.patches import row_exact_gemv, row_exact_qmv
 from omlx.patches.module_cache import stacked_weights
+from omlx.patches.qwen35_verify_qmm import _is_armed as is_verify_armed
 from omlx.patches.qwen35_verify_qmm import is_row_exact_armed
 
 from .cache import (
@@ -55,15 +57,23 @@ from ..qwen3_5.language import (
 from ..qwen3_5 import language as q35_language
 from ..qwen3_5_moe.language import Qwen3_5MoeSparseMoeBlock
 from .config import ModelConfig, TextConfig
+from .qsa_batch_rows import batched_rows_attention
 from .qsa_fast import (
+    _portable_indexer_head_scores,
     batched_causal_block_selection,
+    batched_indexer_scores_exact,
     contiguous_causal_gathered_qsa,
     contiguous_causal_gathered_qsa_decode,
     decode_block_selection_mask,
+    decode_block_selection_masks_rows,
+    decode_block_selection_scores_masks,
     masked_decode_sdpa,
+    masked_decode_sdpa_rows,
     pool_completed_index_keys,
 )
 from . import attn_fused, hc_fused
+
+_ORIGINAL_DECODE_SELECT_MASK = decode_block_selection_mask
 
 logger = logging.getLogger(__name__)
 
@@ -135,11 +145,6 @@ class _PLESpeculativeState:
     input_ids: mx.array
     conv_state: mx.array
     conv_inputs: mx.array
-    # Host copies of ``history`` and ``input_ids`` when the SSD-backed table
-    # hashed this window on the host; rollback rebuilds the host mirror of the
-    # restored token window from them instead of reading it back from MLX.
-    host_history: Optional[np.ndarray] = None
-    host_input_ids: Optional[np.ndarray] = None
 
 
 def configure_mtp_runtime(
@@ -1935,6 +1940,22 @@ class Qwen4ExpQSAIndexer(nn.Module):
         against the completed-block bank ``[B, blocks, D]`` of ``key_len`` keys."""
 
         batch, _, seq_len, _ = query.shape
+        if (
+            batch == 1
+            and seq_len == 1
+            and past_len == key_len - 1
+            and _indexer_fast_select_allowed(self)
+        ):
+            fused_mask = decode_block_selection_scores_masks(
+                query,
+                pooled_keys,
+                head_dim=self.head_dim,
+                past_len=past_len,
+                compress_ratio=self.compress_ratio,
+                block_topk=self.block_topk,
+            )
+            if fused_mask is not None:
+                return fused_mask.reshape(1, 1, 1, key_len)
         pooled_keys = mx.expand_dims(pooled_keys, axis=1)
         # Score in float32, as the reference does: which blocks win is a discrete
         # choice, and rounding the products flips the ones near the cut-off.
@@ -2073,6 +2094,17 @@ class Qwen4ExpQSAIndexer(nn.Module):
             use_sparse[None, :, None], selected_tokens | tail, causal
         )
         return selected_tokens[:, None]
+
+
+_ORIGINAL_ALIGNED_ROW_MASK = Qwen4ExpQSAIndexer.aligned_row_mask
+
+
+def _indexer_fast_select_allowed(indexer: Qwen4ExpQSAIndexer) -> bool:
+    return (
+        type(indexer).aligned_row_mask is _ORIGINAL_ALIGNED_ROW_MASK
+        and "aligned_row_mask" not in indexer.__dict__
+        and decode_block_selection_mask is _ORIGINAL_DECODE_SELECT_MASK
+    )
 
 
 class Qwen4ExpAttention(Qwen3_5Attention):
@@ -2431,11 +2463,8 @@ class Qwen4ExpAttention(Qwen3_5Attention):
     ) -> mx.array:
         """Attend every verify row exactly as its serial decode step would.
 
-        Projections, norms and RoPE are per-row arithmetic already. Each row
-        then appends its own indexer key, pools blocks on the serial schedule
-        and runs the serial arm for its prefix: gathered QSA decode past the
-        block budget, otherwise plain one-row SDPA over the whole prefix
-        (what the official path computes when the indexer selects every block).
+        A row may select only blocks completed at its position. The remaining
+        causal tail is handled by the singleton decode path.
         """
 
         batch, length, _ = x.shape
@@ -2465,25 +2494,49 @@ class Qwen4ExpAttention(Qwen3_5Attention):
             text_position_ids,
         ).transpose(0, 2, 1, 3)
 
+        ratio = self.indexer.compress_ratio
+        grouped_scores = None
+        if 2 <= length <= 4 and (past_len + 1) // ratio > self.indexer.block_topk:
+            cache.update_indexer(raw_index_keys, text_position_ids)
+            bank = cache.pooled_indexer_keys(
+                ratio,
+                self.indexer.k_layernorm,
+                self.indexer._apply_rope,
+                cache_tag=self.indexer,
+            )
+            bank_f32 = _pooled_bank_f32(cache, self.indexer)
+            grouped_scores = _portable_indexer_head_scores(
+                index_queries,
+                bank if bank_f32 is None else bank_f32,
+                self.indexer.head_dim,
+            )
+
         outputs = []
         for row in range(length):
             key_tokens = past_len + row + 1
             # A decode step's query is a contiguous [1, H, 1, D] array; the
             # native decode SDPA accepts only that layout.
             row_queries = mx.contiguous(queries[:, :, row : row + 1])
-            cache.update_indexer(
-                raw_index_keys[:, row : row + 1],
-                text_position_ids[..., row : row + 1],
-            )
+            if grouped_scores is None:
+                cache.update_indexer(
+                    raw_index_keys[:, row : row + 1],
+                    text_position_ids[..., row : row + 1],
+                )
             row_keys = keys[..., :key_tokens, :]
             row_values = values[..., :key_tokens, :]
             if key_tokens // self.indexer.compress_ratio > self.indexer.block_topk:
-                pooled_index_keys = cache.pooled_indexer_keys(
-                    self.indexer.compress_ratio,
-                    self.indexer.k_layernorm,
-                    self.indexer._apply_rope,
-                    cache_tag=self.indexer,
-                )
+                row_scores = None
+                if grouped_scores is None:
+                    pooled_index_keys = cache.pooled_indexer_keys(
+                        ratio,
+                        self.indexer.k_layernorm,
+                        self.indexer._apply_rope,
+                        cache_tag=self.indexer,
+                    )
+                else:
+                    complete = key_tokens // ratio
+                    pooled_index_keys = bank[:, :complete]
+                    row_scores = grouped_scores[:, row : row + 1, :, :complete]
                 output = contiguous_causal_gathered_qsa_decode(
                     row_queries,
                     row_keys,
@@ -2496,8 +2549,13 @@ class Qwen4ExpAttention(Qwen3_5Attention):
                     indexer_head_dim=self.indexer.head_dim,
                     compress_ratio=self.indexer.compress_ratio,
                     token_budget=self.indexer.token_budget,
-                    pooled_index_keys_f32=_pooled_bank_f32(cache, self.indexer),
+                    pooled_index_keys_f32=(
+                        _pooled_bank_f32(cache, self.indexer)
+                        if row_scores is None
+                        else None
+                    ),
                     verify_row=True,
+                    head_scores=row_scores,
                 )
             else:
                 output = q35_language.scaled_dot_product_attention(
@@ -2595,19 +2653,15 @@ class Qwen4ExpAttention(Qwen3_5Attention):
         )
         cache.update_indexer(projected[:, :, indexer.n_heads :].squeeze(2), index_positions)
         index_queries = indexer._apply_rope(index_queries, index_positions)
+        raw_pooled_keys = cache.pooled_indexer_keys(
+            indexer.compress_ratio,
+            indexer.k_layernorm,
+            indexer._apply_rope,
+            cache_tag=indexer,
+        )
+        # Local patch: score against the cache's exact float32 mirror of the
+        # pooled bank instead of re-casting the whole bank per call.
         pooled_f32 = _pooled_bank_f32(cache, indexer)
-        if pooled_f32 is not None:
-            pooled_keys = mx.expand_dims(pooled_f32, axis=1)
-        else:
-            pooled_keys = mx.expand_dims(
-                cache.pooled_indexer_keys(
-                    indexer.compress_ratio,
-                    indexer.k_layernorm,
-                    indexer._apply_rope,
-                    cache_tag=indexer,
-                ),
-                axis=1,
-            ).astype(mx.float32)
 
         if fused:
             values = v_out.reshape(batch, length, self.num_key_value_heads, -1).transpose(
@@ -2626,34 +2680,105 @@ class Qwen4ExpAttention(Qwen3_5Attention):
             )
             gate = mx.sigmoid(gate)
 
-        outputs = []
-        for row in range(length):
-            key_tokens = past_len + row + 1
-            blocks = key_tokens // indexer.compress_ratio
-            # A contiguous one-row FP32 query, as the serial step builds it: a
-            # strided row view takes another matmul kernel (other FP32 sums).
-            scores = index_queries[:, :, row : row + 1].astype(mx.float32) @ pooled_keys[
-                :, :, :blocks
-            ].transpose(0, 1, 3, 2)
-            row_mask = indexer.aligned_row_mask(scores, key_tokens)
-            row_queries = queries[:, :, row : row + 1]
-            row_keys = keys[..., :key_tokens, :]
-            row_values = values[..., :key_tokens, :]
-            output = masked_decode_sdpa(
-                row_queries, row_keys, row_values, row_mask, self.scale
+        n_last = past_len + length
+        fast_select = _indexer_fast_select_allowed(indexer)
+        masks_2d = None
+        row_masks = None
+        if fast_select:
+            masks_2d = decode_block_selection_scores_masks(
+                index_queries,
+                raw_pooled_keys,
+                head_dim=indexer.head_dim,
+                past_len=past_len,
+                compress_ratio=indexer.compress_ratio,
+                block_topk=indexer.block_topk,
             )
-            if output is None:
-                output = q35_language.scaled_dot_product_attention(
-                    row_queries,
-                    row_keys,
-                    row_values,
-                    cache=cache,
-                    scale=self.scale,
-                    mask=row_mask,
+            if masks_2d is None and batched_indexer_scores_exact(
+                index_queries.dtype, indexer.n_heads, indexer.head_dim, length
+            ):
+                max_blocks = n_last // indexer.compress_ratio
+                if pooled_f32 is not None:
+                    pooled_keys = mx.expand_dims(pooled_f32[:, :max_blocks], axis=1)
+                else:
+                    pooled_keys = mx.expand_dims(
+                        raw_pooled_keys[:, :max_blocks], axis=1
+                    ).astype(mx.float32)
+                all_scores = index_queries.astype(mx.float32) @ pooled_keys.transpose(
+                    0, 1, 3, 2
                 )
-            outputs.append(output)
-        output = mx.concatenate(outputs, axis=2).transpose(0, 2, 1, 3)
-        output = output.reshape(batch, length, -1) * gate
+                masks_2d = decode_block_selection_masks_rows(
+                    all_scores,
+                    head_dim=indexer.head_dim,
+                    past_len=past_len,
+                    compress_ratio=indexer.compress_ratio,
+                    block_topk=indexer.block_topk,
+                )
+        if masks_2d is None:
+            if pooled_f32 is not None:
+                pooled_keys = mx.expand_dims(pooled_f32, axis=1)
+            else:
+                pooled_keys = mx.expand_dims(raw_pooled_keys, axis=1).astype(mx.float32)
+            row_masks = []
+            for row in range(length):
+                key_tokens = past_len + row + 1
+                blocks = key_tokens // indexer.compress_ratio
+                # A contiguous one-row FP32 query, as the serial step builds it: a
+                # strided row view takes another matmul kernel (other FP32 sums).
+                scores = index_queries[:, :, row : row + 1].astype(
+                    mx.float32
+                ) @ pooled_keys[:, :, :blocks].transpose(0, 1, 3, 2)
+                row_masks.append(indexer.aligned_row_mask(scores, key_tokens))
+            if all(m.dtype == mx.bool_ and m.shape == (1, 1, 1, past_len + r + 1) for r, m in enumerate(row_masks)):
+                padded = [
+                    mx.pad(m.reshape(-1), [(0, n_last - (past_len + r + 1))])
+                    if past_len + r + 1 < n_last
+                    else m.reshape(-1)
+                    for r, m in enumerate(row_masks)
+                ]
+                masks_2d = mx.stack(padded, axis=0)
+
+        output = (
+            masked_decode_sdpa_rows(
+                queries,
+                keys[..., :n_last, :],
+                values[..., :n_last, :],
+                masks_2d,
+                gate,
+                self.scale,
+                past_len,
+            )
+            if masks_2d is not None
+            else None
+        )
+        if output is None:
+            outputs = []
+            for row in range(length):
+                key_tokens = past_len + row + 1
+                row_mask = (
+                    row_masks[row]
+                    if row_masks is not None
+                    else masks_2d[row : row + 1, :key_tokens].reshape(
+                        1, 1, 1, key_tokens
+                    )
+                )
+                row_queries = queries[:, :, row : row + 1]
+                row_keys = keys[..., :key_tokens, :]
+                row_values = values[..., :key_tokens, :]
+                row_out = masked_decode_sdpa(
+                    row_queries, row_keys, row_values, row_mask, self.scale
+                )
+                if row_out is None:
+                    row_out = q35_language.scaled_dot_product_attention(
+                        row_queries,
+                        row_keys,
+                        row_values,
+                        cache=cache,
+                        scale=self.scale,
+                        mask=row_mask,
+                    )
+                outputs.append(row_out)
+            output = mx.concatenate(outputs, axis=2).transpose(0, 2, 1, 3)
+            output = output.reshape(batch, length, -1) * gate
         if fused:
             return self._fused_output(output, length)
         return _VERIFIER._linear(self.o_proj, output)
@@ -2786,6 +2911,26 @@ class Qwen4ExpAttention(Qwen3_5Attention):
         queries, keys, values, gate, _ = self._prepare_projected_qkv(
             q_proj_output, keys, values, cache, position_ids, None, None
         )
+
+        output = batched_rows_attention(
+            index_queries,
+            pooled,
+            queries,
+            keys,
+            values,
+            paddings,
+            cache.index_offset,
+            compress_ratio=ratio,
+            block_topk=indexer.block_topk,
+            scale=self.scale,
+        )
+        if output is not None:
+            output = output.reshape(batch, length, -1) * mx.sigmoid(gate)
+            return (
+                _target_verify_linear(self.o_proj, output)
+                if target_verify
+                else self.o_proj(output)
+            )
 
         # Each query sees its row's tokens up to itself.
         width = cache.index_offset
@@ -2997,7 +3142,8 @@ class Qwen4ExpAttention(Qwen3_5Attention):
         if not (dense or rows == 1):
             return 0
         if (
-            dense
+            not self._dense_sdpa_gate_ready(x, position_ids)
+            or dense
             and attn_fused.row_plan(past + 1, past + rows) is None
             or not self._fused_projections_ready(x, position_ids)
         ):
@@ -3100,22 +3246,27 @@ class Qwen4ExpAttention(Qwen3_5Attention):
             rope_scale=rotary.attention_scaling,
         )
 
+    def _dense_sdpa_gate_ready(self, x: mx.array, position_ids: Optional[mx.array]) -> bool:
+        rotary = self.rotary_emb
+        return attn_fused.ready(
+            x.dtype,
+            self.num_attention_heads,
+            self.num_key_value_heads,
+            self.head_dim,
+            rotary.dim,
+            3 if position_ids is None else position_ids.ndim,
+        )
+
     def _fused_projections_ready(self, x: mx.array, position_ids: Optional[mx.array]) -> bool:
         """Whether ``_fused_prologue`` runs these rows: the grouped projection
-        launch takes the four projections and the kernels this layout."""
-        rotary = self.rotary_emb
+        launch takes the four projections and ``prep_qk`` this layout."""
         projs = (self.q_proj, self.k_proj, self.v_proj, self.indexer.index_qk_proj)
         if not (
-            self._prep_ready(x, 3 if position_ids is None else position_ids.ndim)
-            and attn_fused.ready(
-                x.dtype,
-                self.num_attention_heads,
-                self.num_key_value_heads,
-                self.head_dim,
-                rotary.dim,
-                3 if position_ids is None else position_ids.ndim,
-            )
+            position_ids is None
+            or tuple(position_ids.shape) in ((1, x.shape[1]), (3, 1, x.shape[1]))
         ):
+            return False
+        if not self._prep_ready(x, 3 if position_ids is None else position_ids.ndim):
             return False
         if all(isinstance(proj, nn.QuantizedLinear) for proj in projs):
             return (
@@ -3127,11 +3278,20 @@ class Qwen4ExpAttention(Qwen3_5Attention):
                 )
                 is not None
             )
-        return all(
-            type(proj) is nn.Linear
-            and proj.weight.dtype == x.dtype
-            and "bias" not in proj
-            for proj in projs
+        k = int(x.shape[-1])
+        return (
+            x.dtype in (mx.bfloat16, mx.float16)
+            and k >= 128
+            and k % 128 == 0
+            and mx.default_device() == mx.gpu
+            and all(
+                type(proj) is nn.Linear
+                and proj.weight.dtype == x.dtype
+                and "bias" not in proj
+                and 4 <= int(proj.weight.shape[0])
+                and k < 16 * int(proj.weight.shape[0])
+                for proj in projs
+            )
         )
 
     def _fused_prologue(self, x: mx.array, past: int, position_ids: Optional[mx.array]):
@@ -3292,6 +3452,13 @@ class Qwen4ExpGatedResidual(nn.Module):
                 fused = hc_fused.fused_forward(self, hyper_input, write)
             elif not target_verify and hc_fused.prefill_compatible(self, hyper_input):
                 fused = hc_fused.prefill_forward(self, hyper_input, write)
+            elif (
+                target_verify
+                and is_verify_armed()
+                and hc_fused.write_enabled()
+                and hc_fused.prefill_compatible(self, hyper_input)
+            ):
+                fused = hc_fused.verify_forward(self, hyper_input, write)
             elif hc_fused.write_enabled() and hc_fused.dense_compatible(
                 self, hyper_input
             ):
@@ -3309,6 +3476,14 @@ class Qwen4ExpGatedResidual(nn.Module):
                 return fused
         if not target_verify and hc_fused.prefill_compatible(self, hyper_input):
             fused = hc_fused.prefill_forward(self, hyper_input)
+            if fused is not None:
+                return fused
+        if (
+            target_verify
+            and is_verify_armed()
+            and hc_fused.prefill_compatible(self, hyper_input)
+        ):
+            fused = hc_fused.verify_forward(self, hyper_input)
             if fused is not None:
                 return fused
         if hc_fused.dense_compatible(self, hyper_input):
@@ -3610,35 +3785,70 @@ _PLE_PAGE_SIZE = os.sysconf("SC_PAGE_SIZE")
 # Gathers of more rows read their missing pages on the I/O pool first; smaller
 # ones (a decode token's rows in each shard) are advised to the kernel instead.
 _PLE_POOL_PREFETCH_ROWS = 8
+# Gathers of at most this many rows (decode and verify steps) copy each
+# tensor family's rows in one vectorized read.
+_PLE_SMALL_GATHER_ROWS = 256
 # Slow gathers may indicate page eviction. Allow normal gather overhead and
 # rate-limit retries; elapsed time is a heuristic, not a residency check.
 _PLE_REARM_FLOOR_SECONDS = 0.0005
 _PLE_REARM_PER_ROW_SECONDS = 2e-6
 _PLE_REARM_MIN_INTERVAL_SECONDS = 60.0
-# A decode or verify gather reads one or two rows from each of many tensors
-# (16 rows per token over 128 shards, times weight, scales and biases), too few
-# per tensor for the pool prefetch, so its page faults ran one after another
-# while the GPU waited (about 80 us each on M5 Max internal SSD). Advising
-# every page of the gather with MADV_WILLNEED before copying any of them lets
-# the kernel overlap the reads: 48 cold pages took 0.3 ms instead of 3.6-4.3
-# ms. Prefill chunks keep the pool prefetch. OMLX_QWEN4_PLE_ADVISE=0 disables.
-_PLE_ADVISE = os.environ.get("OMLX_QWEN4_PLE_ADVISE", "1").strip() != "0"
-_PLE_ADVISE_MAX_ROWS = 1024
-# The per-shard loop then cost more host time than the reads: a 4-row verify
-# window touches ~57 of 128 shards, three tensors each, and every one went
-# through its own Python call and small numpy ops (0.75 ms warm, 2.7 ms with
-# cold pages, on the critical path after the drafts arrive). Gathers of up to
-# _PLE_ADVISE_MAX_ROWS rows instead copy each tensor family with one byte
-# gather per checkpoint file (9 files for Flash-Next), from a layout computed
-# once. OMLX_QWEN4_PLE_FAST_GATHER=0 keeps the per-shard copy.
-_PLE_FAST_GATHER = os.environ.get("OMLX_QWEN4_PLE_FAST_GATHER", "1").strip() != "0"
-# Hash the n-gram rows of an SSD-backed table on the host from the token ids
-# rather than in an MLX graph evaluated in the middle of the forward, which
-# cost a GPU round trip per step. OMLX_QWEN4_PLE_HOST_INDICES=0 disables.
-_PLE_HOST_INDICES = (
-    os.environ.get("OMLX_QWEN4_PLE_HOST_INDICES", "1").strip() != "0"
-)
-_PLE_ITEM_SIZES = {"BF16": 2, "F16": 2, "F32": 4, "U32": 4, "F8_E4M3": 1}
+_PLE_ROW_BATCH_ROWS = 256
+_PLE_ROW_BATCH_MAX_GAP = 65536
+_PLE_ROW_READ_RETRY_SECONDS = 60.0
+_PLE_MINCORE = ctypes.CFUNCTYPE(
+    ctypes.c_int, ctypes.c_void_p, ctypes.c_size_t, ctypes.c_void_p
+)(("mincore", ctypes.CDLL(None)))
+
+
+def _ple_plan_row_runs(fd, rows, base_offset, row_bytes):
+    unique, inverse = np.unique(rows, return_inverse=True)
+    index = np.arange(unique.size)
+    first = np.ones(unique.size, dtype=bool)
+    if unique.size > 1:
+        first[1:] = (np.diff(unique) - 1) * row_bytes > _PLE_ROW_BATCH_MAX_GAP
+    run = np.maximum.accumulate(np.where(first, index, 0))
+    first |= (index - run) % _PLE_ROW_BATCH_ROWS == 0
+    run = np.maximum.accumulate(np.where(first, index, 0))
+    inner = ((unique - unique[run]) * row_bytes).tolist()
+    starts = np.flatnonzero(first)
+    stops = np.append(starts[1:], unique.size)
+    packed = np.empty((unique.size, row_bytes), dtype=np.uint8)
+    target = memoryview(packed).cast("B")
+    runs = [
+        (fd, low, high, offset, length, row_bytes, inner, target)
+        for low, high, offset, length in zip(
+            starts.tolist(),
+            stops.tolist(),
+            (base_offset + unique[starts].astype(np.int64) * row_bytes).tolist(),
+            ((unique[stops - 1] - unique[starts] + 1) * row_bytes).tolist(),
+        )
+    ]
+    return runs, packed, inverse
+
+
+def _ple_run_row_reads(group) -> None:
+    for fd, low, high, offset, length, row_bytes, inner, target in group:
+        data = os.pread(fd, length, offset)
+        if len(data) < length:
+            parts = [data]
+            got = len(data)
+            while got < length:
+                more = os.pread(fd, length - got, offset + got)
+                if not more:
+                    raise ValueError("Truncated Qwen4 PLE rows")
+                parts.append(more)
+                got += len(more)
+            data = b"".join(parts)
+        if length == (high - low) * row_bytes:
+            target[low * row_bytes : high * row_bytes] = data
+            continue
+        view = memoryview(data)
+        for row in range(low, high):
+            start = inner[row]
+            target[row * row_bytes : (row + 1) * row_bytes] = view[
+                start : start + row_bytes
+            ]
 
 
 class _SafeTensorMMap:
@@ -3651,6 +3861,7 @@ class _SafeTensorMMap:
         self.path = path
         self._file = None
         self._mapping = None
+        self._row_reads_until: dict[str, float] = {}
         with _PLE_RESOURCE_LOCK:
             try:
                 # FileIO has no buffered-reader mutex inherited from another thread.
@@ -3692,7 +3903,7 @@ class _SafeTensorMMap:
                 raise RuntimeError("SSD-backed Qwen4 PLE reader is closed")
             return self._rows_np_owned(key, rows)
 
-    def _rows_np_owned(self, key, rows):
+    def _tensor_layout(self, key: str):
         entry = self._header[key]
         shape = tuple(entry["shape"])
         start, end = entry["data_offsets"]
@@ -3709,6 +3920,39 @@ class _SafeTensorMMap:
         np_dtype, item_size = dtype_info
         if len(shape) != 2 or end - start != math.prod(shape) * item_size:
             raise ValueError(f"Invalid sparse PLE tensor layout for {key}")
+        return shape, dtype, np_dtype, self._data_start + start, shape[1] * item_size
+
+    def _unseen_rows(self, row_indices, base_offset: int, row_bytes: int):
+        seen = np.frombuffer(self._seen_pages, dtype=np.uint8)
+        offsets = base_offset + row_indices.astype(np.int64, copy=False) * row_bytes
+        first = offsets // _PLE_PAGE_SIZE
+        last = (offsets + row_bytes - 1) // _PLE_PAGE_SIZE
+        cold = (seen[first] == 0) | (seen[last] == 0)
+        if not cold.any():
+            return np.empty(0, dtype=np.int64), cold
+        pages = np.unique(np.concatenate((first[cold], last[cold])))
+        return pages[seen[pages] == 0], cold
+
+    def _warm_evicted(
+        self, key: str, rows, base_offset: int, row_bytes: int, address: int
+    ) -> bool:
+        now = time.monotonic()
+        if now < self._row_reads_until.get(key, 0.0):
+            return True
+        state = ctypes.c_ubyte()
+        for row in (int(rows[0]), int(rows[-1])):
+            first = base_offset + row * row_bytes
+            last = first + row_bytes - 1
+            for page in {first // _PLE_PAGE_SIZE, last // _PLE_PAGE_SIZE}:
+                page_address = address + page * _PLE_PAGE_SIZE
+                status = _PLE_MINCORE(page_address, _PLE_PAGE_SIZE, ctypes.byref(state))
+                if status or not state.value & 1:
+                    self._row_reads_until[key] = now + _PLE_ROW_READ_RETRY_SECONDS
+                    return True
+        return False
+
+    def _rows_np_owned(self, key, rows):
+        shape, dtype, np_dtype, base_offset, row_bytes = self._tensor_layout(key)
         row_indices = np.asarray(rows, dtype=np.intp)
         if row_indices.size == 0:
             return np.empty((0, shape[1]), dtype=np_dtype), dtype
@@ -3716,15 +3960,15 @@ class _SafeTensorMMap:
         if row_indices.size > _PLE_POOL_PREFETCH_ROWS:
             fully_seen = self._prefetch_missing_pages(
                 row_indices,
-                self._data_start + start,
-                shape[1] * item_size,
+                base_offset,
+                row_bytes,
             )
             gather_start = time.perf_counter() if fully_seen else None
         view = np.ndarray(
             shape,
             dtype=np_dtype,
             buffer=self._mapping,
-            offset=self._data_start + start,
+            offset=base_offset,
         )
         # Integer-array indexing already copies the selected rows out of mmap.
         copied = view[row_indices]
@@ -3744,54 +3988,24 @@ class _SafeTensorMMap:
     def rows(self, key: str, rows: list[int]) -> mx.array:
         return self.to_mx(*self.rows_np(key, rows))
 
-    def advise_rows(self, key: str, rows) -> None:
-        """Start the kernel reading the pages of ``rows`` (MADV_WILLNEED) without waiting."""
-        self._require_owner()
-        row_indices = np.asarray(rows, dtype=np.int64)
-        entry = self._header[key]
-        item_size = _PLE_ITEM_SIZES.get(entry["dtype"])
-        if row_indices.size == 0 or item_size is None or len(entry["shape"]) != 2:
-            return
-        row_bytes = int(entry["shape"][1]) * item_size
-        offsets = self._data_start + entry["data_offsets"][0] + row_indices * row_bytes
-        self.advise_pages(
-            np.unique(
-                np.concatenate(
-                    (offsets // _PLE_PAGE_SIZE, (offsets + row_bytes - 1) // _PLE_PAGE_SIZE)
-                )
-            )
-        )
+    def advise_rows(self, key: str, rows: np.ndarray) -> None:
+        """Ask the kernel to start reading these rows' pages now.
 
-    def advise_pages(self, pages) -> None:
-        """MADV_WILLNEED the given ascending file pages without waiting for them."""
-        self._require_owner()
-        advice = getattr(mmap, "MADV_WILLNEED", None)
-        if advice is None:
-            return
-        with self._resource_lock:
-            if self._mapping is None:
-                return
-            size = len(self._mapping)
-            for page in np.asarray(pages).tolist():
-                start = page * _PLE_PAGE_SIZE
-                if start >= size:
-                    break
-                try:
-                    self._mapping.madvise(advice, start, min(_PLE_PAGE_SIZE, size - start))
-                except (OSError, ValueError):
-                    return
-
-    def bytes_at(self, offsets: np.ndarray) -> np.ndarray:
-        """The mapping's bytes at absolute file ``offsets`` (any shape), copied out."""
+        Copying the rows faults their missing pages in one at a time. Advised
+        first, the kernel reads all of them concurrently; resident pages cost
+        one system call.
+        """
         self._require_owner()
         with self._resource_lock:
             if self._mapping is None or self._file is None:
                 raise RuntimeError("SSD-backed Qwen4 PLE reader is closed")
-            view = np.frombuffer(self._mapping, dtype=np.uint8)
-            try:
-                return view[offsets]
-            finally:
-                del view
+            entry = self._header[key]
+            start, end = entry["data_offsets"]
+            row_bytes = (end - start) // entry["shape"][0]
+            offsets = self._data_start + start + np.asarray(rows, np.int64) * row_bytes
+            pages = offsets // _PLE_PAGE_SIZE * _PLE_PAGE_SIZE
+            for page, row_end in zip(pages.tolist(), (offsets + row_bytes).tolist()):
+                self._mapping.madvise(mmap.MADV_WILLNEED, page, row_end - page)
 
     def _prefetch_missing_pages(self, row_indices, base_offset, row_bytes) -> bool:
         """Prefetch unmarked pages; return whether all were already marked."""
@@ -4061,21 +4275,105 @@ class DiskBackedShardedEmbedding(nn.Module):
             return None
         return shard, local, touched, specs, families, dtypes, bits, group_size
 
+    def _row_table(self, family: int):
+        """Per shard: reader, absolute byte offset of row 0, and row width, for one tensor family."""
+        tables = self.__dict__.setdefault("_row_tables", {})
+        table = tables.get(family)
+        if table is None:
+            readers, reader_ids, bases, widths = [], [], [], []
+            for shard_index in range(len(self.shard_sizes)):
+                key = self._shard_specs[shard_index][family]
+                reader = self._tensor_readers[key]
+                if reader not in readers:
+                    readers.append(reader)
+                entry = reader._header[key]
+                start, end = entry["data_offsets"]
+                reader_ids.append(readers.index(reader))
+                bases.append(reader._data_start + start)
+                widths.append((end - start) // entry["shape"][0])
+            table = (
+                readers,
+                np.asarray(reader_ids, dtype=np.int64),
+                np.asarray(bases, dtype=np.int64),
+                np.asarray(widths, dtype=np.int64),
+            )
+            tables[family] = table
+        return table
+
+    def _assemble_small(self, host: np.ndarray, plan) -> dict[int, np.ndarray] | None:
+        """``_assemble`` for a few rows: one byte gather per tensor family and
+        file instead of one call per row. Every page the rows touch is advised
+        before the copy, as ``_assemble`` advises a decode token's rows, so
+        evicted pages are read together rather than faulted one by one."""
+        shard, local, _, _, families, dtypes, _, _ = plan
+        np_types = {"BF16": "<u2", "F16": "<f2", "F32": "<f4", "U32": "<u4", "F8_E4M3": "u1"}
+        reads = []
+        for family in families:
+            readers, reader_ids, bases, widths = self._row_table(family)
+            row_widths = widths[shard]
+            width = int(row_widths[0])
+            np_type = np_types.get(dtypes[family])
+            if np_type is None or (row_widths != width).any() or width % np.dtype(np_type).itemsize:
+                return None
+            offsets = bases[shard] + local * width
+            row_readers = reader_ids[shard]
+            for reader_id in np.unique(row_readers):
+                mask = row_readers == reader_id
+                reads.append((family, readers[int(reader_id)], mask, offsets[mask], width))
+        for _, reader, _, row_offsets, width in reads:
+            with reader._resource_lock:
+                if reader._mapping is None:
+                    raise RuntimeError("SSD-backed Qwen4 PLE reader is closed")
+                pages = np.unique(
+                    np.concatenate(
+                        (
+                            row_offsets // _PLE_PAGE_SIZE,
+                            (row_offsets + width - 1) // _PLE_PAGE_SIZE,
+                        )
+                    )
+                )
+                for page in pages.tolist():
+                    reader._mapping.madvise(
+                        mmap.MADV_WILLNEED, page * _PLE_PAGE_SIZE, _PLE_PAGE_SIZE
+                    )
+        buffers: dict[int, np.ndarray] = {}
+        for family, reader, mask, row_offsets, width in reads:
+            out = buffers.setdefault(family, np.empty((host.size, width), dtype=np.uint8))
+            with reader._resource_lock:
+                if reader._mapping is None:
+                    raise RuntimeError("SSD-backed Qwen4 PLE reader is closed")
+                mapped = np.frombuffer(reader._mapping, dtype=np.uint8)
+                try:
+                    out[mask] = mapped[
+                        row_offsets[:, None] + np.arange(width, dtype=np.int64)
+                    ]
+                finally:
+                    del mapped
+        return {family: out.view(np_types[dtypes[family]]) for family, out in buffers.items()}
+
     def _assemble(self, host: np.ndarray, plan) -> dict[int, np.ndarray]:
         """Copy every family's rows into one host buffer in index order (runs off the main thread on prefetch)."""
         shard, local, touched, specs, families, _, _, _ = plan
-        buffers: dict[int, np.ndarray] = {}
-        selected = [
-            (spec, np.flatnonzero(shard == shard_index))
-            for shard_index, spec in zip(touched, specs)
-        ]
-        if _PLE_ADVISE and host.size <= _PLE_ADVISE_MAX_ROWS:
-            for spec, positions in selected:
+        slices = []
+        large_shards = 0
+        for shard_index, spec in zip(touched, specs):
+            positions = np.flatnonzero(shard == shard_index)
+            rows = local[positions]
+            if rows.size > _PLE_POOL_PREFETCH_ROWS:
+                large_shards += 1
+            slices.append((positions, rows, spec))
+        # Advise every small slice before copying any: a decode token's missing
+        # pages are then read together, and the copies wait for one drive
+        # latency instead of one per row.
+        for _, rows, spec in slices:
+            if rows.size <= _PLE_POOL_PREFETCH_ROWS:
                 for family in families:
                     key = spec[family]
-                    self._tensor_readers[key].advise_rows(key, local[positions])
-        for spec, positions in selected:
-            rows = local[positions]
+                    self._tensor_readers[key].advise_rows(key, rows)
+        if large_shards > 1:
+            return self._assemble_batched(host, slices, families)
+        buffers: dict[int, np.ndarray] = {}
+        for positions, rows, spec in slices:
             for family in families:
                 key = spec[family]
                 copied, _ = self._tensor_readers[key].rows_np(key, rows)
@@ -4086,90 +4384,106 @@ class DiskBackedShardedEmbedding(nn.Module):
                 buffer[positions] = copied
         return buffers
 
-    def _fast_layout(self):
-        """Byte layout of every shard tensor, per family; None when shards differ in layout.
-
-        Computed once: (families, readers, [(reader index per shard, absolute
-        byte offset per shard, row bytes, numpy dtype, safetensors dtype)], bits,
-        group size).
-        """
-        cached = getattr(self, "_fast_layout_cache", None)
-        if cached is not None:
-            return cached or None
-        specs = [self._shard_specs[index] for index in range(len(self.shard_sizes))]
-        bits, group_size = specs[0][3], specs[0][4]
-        families = [0] if bits is None else [0, 1, 2]
-        numpy_dtypes = {"BF16": "<u2", "F16": "<f2", "F32": "<f4", "U32": "<u4", "F8_E4M3": "u1"}
-        readers: list[_SafeTensorMMap] = []
-        reader_index: dict[int, int] = {}
-        per_family = []
-        layout = None
-        if all(spec[3:] == (bits, group_size) for spec in specs):
-            layout = (families, readers, per_family, bits, group_size)
-            for family in families:
-                reader_of = np.empty(len(specs), dtype=np.int64)
-                base = np.empty(len(specs), dtype=np.int64)
-                row_bytes = dtype = None
-                for shard_index, spec in enumerate(specs):
+    def _assemble_batched(
+        self, host: np.ndarray, slices, families
+    ) -> dict[int, np.ndarray]:
+        readers = sorted(
+            {
+                self._tensor_readers[spec[family]]
+                for _, _, spec in slices
+                for family in families
+            },
+            key=id,
+        )
+        acquired = []
+        try:
+            for reader in readers:
+                reader._resource_lock.acquire()
+                acquired.append(reader)
+            for reader in acquired:
+                if reader._mapping is None or reader._file is None:
+                    raise RuntimeError("SSD-backed Qwen4 PLE reader is closed")
+            addresses = {
+                reader: np.frombuffer(reader._mapping, np.uint8, count=1).ctypes.data
+                for reader in acquired
+            }
+            buffers: dict[int, np.ndarray] = {}
+            run_jobs = []
+            pending_scatter = []
+            pending_seen = []
+            for positions, rows, spec in slices:
+                for family in families:
                     key = spec[family]
                     reader = self._tensor_readers[key]
-                    entry = reader._header[key]
-                    item_size = _PLE_ITEM_SIZES.get(entry["dtype"])
-                    shape = tuple(entry["shape"])
-                    start, end = entry["data_offsets"]
+                    shape, _, np_dtype, base_offset, row_bytes = (
+                        reader._tensor_layout(key)
+                    )
+                    buffer = buffers.get(family)
+                    if buffer is None:
+                        buffer = np.empty((host.size, shape[1]), dtype=np_dtype)
+                        buffers[family] = buffer
                     if (
-                        item_size is None
-                        or len(shape) != 2
-                        or end - start != math.prod(shape) * item_size
-                        or (row_bytes is not None and (shape[1] * item_size, entry["dtype"]) != (row_bytes, dtype))
+                        rows.size <= _PLE_POOL_PREFETCH_ROWS
+                        or row_bytes > _PLE_PAGE_SIZE
                     ):
-                        layout = None
-                        break
-                    row_bytes, dtype = shape[1] * item_size, entry["dtype"]
-                    if id(reader) not in reader_index:
-                        reader_index[id(reader)] = len(readers)
-                        readers.append(reader)
-                    reader_of[shard_index] = reader_index[id(reader)]
-                    base[shard_index] = reader._data_start + start
-                if layout is None:
-                    break
-                per_family.append((reader_of, base, row_bytes, np.dtype(numpy_dtypes[dtype]), dtype))
-        object.__setattr__(self, "_fast_layout_cache", layout or False)
-        return layout
-
-    def _gather_fast(self, host: np.ndarray, layout):
-        """``_plan`` + ``_assemble`` for a small gather, one byte gather per file and family."""
-        families, readers, per_family, bits, group_size = layout
-        offsets = np.asarray(self.shard_offsets, dtype=np.int64)
-        shard = np.searchsorted(offsets, host, side="right") - 1
-        local = host - offsets[shard]
-        jobs = []
-        for family, (reader_of, base, row_bytes, np_dtype, dtype) in zip(families, per_family):
-            jobs.append((family, reader_of[shard], base[shard] + local * row_bytes, row_bytes, np_dtype, dtype))
-        involved = np.unique(np.concatenate([job[1] for job in jobs])).tolist()
-        if _PLE_ADVISE:
-            # Every page of the gather is advised before any is copied, so the
-            # reads of all files and families overlap.
-            for index in involved:
-                spans = []
-                for _, reader_rows, starts, row_bytes, _, _ in jobs:
-                    mine = starts[reader_rows == index]
-                    spans.append(mine // _PLE_PAGE_SIZE)
-                    spans.append((mine + row_bytes - 1) // _PLE_PAGE_SIZE)
-                readers[index].advise_pages(np.unique(np.concatenate(spans)))
-        buffers: dict[int, np.ndarray] = {}
-        dtypes = {}
-        for family, reader_rows, starts, row_bytes, np_dtype, dtype in jobs:
-            out = np.empty((host.size, row_bytes), dtype=np.uint8)
-            columns = np.arange(row_bytes, dtype=np.int64)
-            for index in involved:
-                positions = np.flatnonzero(reader_rows == index)
-                if positions.size:
-                    out[positions] = readers[index].bytes_at(starts[positions, None] + columns)
-            buffers[family] = out.view(np_dtype)
-            dtypes[family] = dtype
-        touched = np.unique(shard).tolist()
-        return buffers, (shard, local, touched, None, families, dtypes, bits, group_size)
+                        buffer[positions] = reader._rows_np_owned(key, rows)[0]
+                        continue
+                    fresh, cold = reader._unseen_rows(rows, base_offset, row_bytes)
+                    if not cold.all() and reader._warm_evicted(
+                        key, rows[~cold], base_offset, row_bytes, addresses[reader]
+                    ):
+                        cold[:] = True
+                    view = np.ndarray(
+                        shape,
+                        dtype=np_dtype,
+                        buffer=reader._mapping,
+                        offset=base_offset,
+                    )
+                    if not cold.any():
+                        gather_start = time.perf_counter()
+                        buffer[positions] = view[rows]
+                        elapsed = time.perf_counter() - gather_start
+                        reader._rearm_if_slow(elapsed, rows.size)
+                        continue
+                    buffer[positions[~cold]] = view[rows[~cold]]
+                    runs, packed, inverse = _ple_plan_row_runs(
+                        reader._file.fileno(), rows[cold], base_offset, row_bytes
+                    )
+                    run_jobs.extend(runs)
+                    pending_scatter.append(
+                        (family, positions[cold], packed, inverse, np_dtype, shape[1])
+                    )
+                    pending_seen.append((reader, fresh))
+            futures = []
+            try:
+                task_count = min(len(run_jobs), _PLE_IO_WORKERS)
+                for index in range(task_count):
+                    futures.append(
+                        _PLE_IO_POOL.submit(
+                            _ple_run_row_reads, run_jobs[index::task_count]
+                        )
+                    )
+                for future in futures:
+                    future.result()
+            finally:
+                wait(futures)
+            for (
+                family,
+                dst_positions,
+                packed,
+                inverse,
+                np_dtype,
+                cols,
+            ) in pending_scatter:
+                buffers[family][dst_positions] = (
+                    packed[inverse].view(np_dtype).reshape((-1, cols))
+                )
+            for reader, fresh in pending_seen:
+                np.frombuffer(reader._seen_pages, dtype=np.uint8)[fresh] = 1
+            return buffers
+        finally:
+            for reader in reversed(acquired):
+                reader._resource_lock.release()
 
     def _require_owner(self):
         _ple_require_owner(self._owner_pid)
@@ -4213,22 +4527,24 @@ class DiskBackedShardedEmbedding(nn.Module):
                 raise RuntimeError("SSD-backed Qwen4 PLE embedding is closed")
             return self._call_owned(indices)
 
-    def gather_host(self, host: np.ndarray) -> mx.array:
-        """Rows for host-computed indices; ``__call__`` without the MLX readback."""
+    def gather_host(self, host: np.ndarray, shape: tuple[int, ...]) -> mx.array:
+        """Rows for indices already on the host, in ``shape`` order.
+
+        Unlike ``__call__`` this does not evaluate an index array on the
+        device, so the forward does not wait here for the layers queued
+        before the gather."""
         self._require_owner()
-        shape = tuple(host.shape)
-        flat = np.ascontiguousarray(host, dtype=np.int64).reshape(-1)
-        if flat.size and (int(flat.min()) < 0 or int(flat.max()) >= self.shard_offsets[-1]):
+        if host.size and (host.min() < 0 or host.max() >= self.shard_offsets[-1]):
             raise IndexError("embedding index is outside the sharded vocabulary")
         with self._prefetch_lock:
             if self._prefetch_closed:
                 raise RuntimeError("SSD-backed Qwen4 PLE embedding is closed")
-            return self._gather_owned(flat, shape)
+            return self._gather_owned(host, tuple(shape), small=True)
 
     def _call_owned(self, indices):
         return self._gather_owned(self._host_indices(indices), indices.shape)
 
-    def _gather_owned(self, host, shape):
+    def _gather_owned(self, host, shape, small=False):
         if host.size == 0:
             return mx.zeros((*shape, self.dims), dtype=self.weight_scale.dtype)
         pending = self._pending.pop(host.tobytes(), None)
@@ -4237,17 +4553,13 @@ class DiskBackedShardedEmbedding(nn.Module):
             self.last_prefetch_hit = True
         else:
             self.last_prefetch_hit = False
-            layout = (
-                self._fast_layout()
-                if _PLE_FAST_GATHER and host.size <= _PLE_ADVISE_MAX_ROWS
-                else None
-            )
-            if layout is not None:
-                buffers, plan = self._gather_fast(host, layout)
-            else:
-                plan = self._plan(host)
-                if plan is None:
-                    return self._gather_per_shard([int(index) for index in host], shape)
+            plan = self._plan(host)
+            if plan is None:
+                return self._gather_per_shard([int(index) for index in host], shape)
+            buffers = None
+            if small and host.size <= _PLE_SMALL_GATHER_ROWS:
+                buffers = self._assemble_small(host, plan)
+            if buffers is None:
                 buffers = self._assemble(host, plan)
         _, _, touched, _, families, dtypes, bits, group_size = plan
         self.last_touched_shards = tuple(touched)
@@ -4873,6 +5185,12 @@ class Qwen4ExpNGramEmbedding(nn.Module):
         )
         self.ngram_heads_vocab_sizes = mx.array(head_vocab_sizes, dtype=mx.int64)
         self.ngram_heads_offsets = mx.array(head_offsets, dtype=mx.int64)
+        # The same hash constants for host-side hashing (SSD-backed tables).
+        self._host_hash = (
+            np.asarray(self.layer_multipliers.tolist(), dtype=np.int64),
+            np.asarray(head_vocab_sizes, dtype=np.int64),
+            np.asarray(head_offsets, dtype=np.int64),
+        )
         # Rows each head's indices fall in (the sharded lookup picks shards
         # per head on the device).
         self._head_row_ranges = tuple(
@@ -4955,6 +5273,90 @@ class Qwen4ExpNGramEmbedding(nn.Module):
 
         return mx.concatenate(blocks, axis=-1)[:, -length:]
 
+    def _host_shift_right_ignore_eos(self, tokens: np.ndarray, shift: int) -> np.ndarray:
+        """``_shift_right_ignore_eos`` on host int64 tokens ``[batch, seq_len]``."""
+        if shift == 0:
+            return tokens
+        batch, seq_len = tokens.shape
+        positions = np.arange(seq_len, dtype=np.int64)
+        eos_positions = np.where(tokens == self.eos_token_id, positions, -1)
+        previous_eos_inclusive = np.maximum.accumulate(eos_positions, axis=1)
+        previous_eos = np.concatenate(
+            [np.full((batch, 1), -1, dtype=np.int64), previous_eos_inclusive[:, :-1]],
+            axis=1,
+        )
+        position_in_segment = positions[None] - (previous_eos + 1)
+        source_positions = positions - shift
+        shifted = tokens[:, np.maximum(source_positions, 0)]
+        valid = (position_in_segment >= shift) & (source_positions[None] >= 0)
+        return np.where(valid, shifted, self.eos_token_id)
+
+    def _host_ngram_indices(self, token_history: np.ndarray, length: int) -> np.ndarray:
+        """``_ngram_indices`` on the host. The multipliers keep every product
+        below 2**63 for in-vocabulary tokens, so int64 arithmetic matches."""
+        multipliers, sizes, offsets = self._host_hash
+        shifted_tokens = [
+            self._host_shift_right_ignore_eos(token_history, shift)
+            for shift in range(self.ngram_size)
+        ]
+        blocks = []
+        for ngram in range(2, self.ngram_size + 1):
+            start = (ngram - 2) * self.heads_per_ngram
+            end = start + self.heads_per_ngram
+            mixed_ids = shifted_tokens[0] * multipliers[0]
+            for position in range(1, ngram):
+                mixed_ids = np.bitwise_xor(
+                    mixed_ids, shifted_tokens[position] * multipliers[position]
+                )
+            blocks.append(
+                mixed_ids[..., None] % sizes[None, None, start:end]
+                + offsets[None, None, start:end]
+            )
+        return np.concatenate(blocks, axis=-1)[:, -length:]
+
+    def schedule_host_inputs(self, input_ids: mx.array, cache) -> None:
+        """Queue what ``_call_host`` reads back ahead of the forward's layers.
+
+        Evaluated here, before the first layer is queued, the token ids and
+        the previous token window are ready when this layer reads them,
+        instead of waiting for the layers queued in between."""
+        if not hasattr(self.ngram_embedding, "gather_host"):
+            return
+        if cache is not None and cache[3] is not None:
+            mx.async_eval(input_ids, cache[3])
+        else:
+            mx.async_eval(input_ids)
+
+    def _host_previous_context(self, tokens: np.ndarray, cache) -> np.ndarray:
+        """The previous ``context_len`` tokens on the host."""
+        if cache is None or cache[3] is None:
+            return np.full(
+                (tokens.shape[0], self.context_len), self.eos_token_id, dtype=np.int64
+            )
+        return np.asarray(cache[3]).astype(np.int64)
+
+    def _call_host(self, input_ids: mx.array, cache: Optional[ArraysCache]):
+        """``__call__`` for an SSD-backed table, hashing the rows on the host.
+
+        The rows must be read on the host, so the token ids are needed there.
+        ``schedule_host_inputs`` queued the ids and the previous window before
+        the first layer, so reading them waits only for the step that produced
+        them; hashing on the device would also wait for the layers queued
+        before this one (and one more device round trip)."""
+        tokens = np.asarray(input_ids).astype(np.int64)
+        history = np.concatenate(
+            [self._host_previous_context(tokens, cache), tokens], axis=-1
+        )
+        if cache is not None:
+            token_history = mx.concatenate(
+                [self._previous_context(input_ids, cache), input_ids.astype(mx.int64)],
+                axis=-1,
+            )
+            cache.update_window(3, token_history, self.context_len)
+        indices = self._host_ngram_indices(history, tokens.shape[1])
+        embeddings = self.ngram_embedding.gather_host(indices.reshape(-1), indices.shape)
+        return embeddings.reshape(*embeddings.shape[:-2], -1)
+
     def prefetch(self, next_ids: mx.array, previous_context: mx.array) -> None:
         """Gather the rows of an upcoming chunk ahead of time (SSD-backed tables only)."""
         prefetch = getattr(self.ngram_embedding, "prefetch", None)
@@ -4964,99 +5366,9 @@ class Qwen4ExpNGramEmbedding(nn.Module):
         history = mx.concatenate([previous_context.astype(mx.int64), next_ids], axis=-1)
         prefetch(self._ngram_indices(history, next_ids.shape[1]))
 
-    def _host_hash_tables(self) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
-        """Host copies of the multipliers, head sizes and offsets, taken after load."""
-        source = (
-            self.layer_multipliers,
-            self.ngram_heads_vocab_sizes,
-            self.ngram_heads_offsets,
-        )
-        cached = getattr(self, "_host_tables", None)
-        if cached is None or any(a is not b for a, b in zip(cached[0], source)):
-            tables = tuple(np.array(array.tolist(), dtype=np.int64) for array in source)
-            cached = (source, tables)
-            object.__setattr__(self, "_host_tables", cached)
-        return cached[1]
-
-    def _ngram_indices_host(self, token_history: np.ndarray, length: int) -> np.ndarray:
-        """``_ngram_indices`` in numpy; int64 products wrap and ``%`` floors as in MLX."""
-        multipliers, sizes, offsets = self._host_hash_tables()
-        batch, steps = token_history.shape
-        positions = np.arange(steps, dtype=np.int64)
-        eos_positions = np.where(token_history == self.eos_token_id, positions, -1)
-        previous_eos_inclusive = np.maximum.accumulate(eos_positions, axis=1)
-        previous_eos = np.concatenate(
-            [np.full((batch, 1), -1, dtype=np.int64), previous_eos_inclusive[:, :-1]],
-            axis=1,
-        )
-        position_in_segment = positions[None] - (previous_eos + 1)
-        shifted_tokens = [token_history]
-        for shift in range(1, self.ngram_size):
-            source_positions = positions - shift
-            gather_positions = np.broadcast_to(
-                np.maximum(source_positions, 0)[None], (batch, steps)
-            )
-            shifted = np.take_along_axis(token_history, gather_positions, axis=1)
-            valid = (position_in_segment >= shift) & (source_positions[None] >= 0)
-            shifted_tokens.append(np.where(valid, shifted, self.eos_token_id))
-        blocks = []
-        with np.errstate(over="ignore"):
-            for ngram in range(2, self.ngram_size + 1):
-                start = (ngram - 2) * self.heads_per_ngram
-                end = start + self.heads_per_ngram
-                mixed_ids = shifted_tokens[0] * multipliers[0]
-                for position in range(1, ngram):
-                    mixed_ids = np.bitwise_xor(
-                        mixed_ids, shifted_tokens[position] * multipliers[position]
-                    )
-                ngram_ids = np.mod(mixed_ids[..., None], sizes[start:end][None, None])
-                blocks.append(ngram_ids + offsets[start:end][None, None])
-        return np.concatenate(blocks, axis=-1)[:, -length:]
-
-    def _previous_context_host(self, cache, batch: int) -> np.ndarray:
-        if cache is None or cache[3] is None:
-            return np.full((batch, self.context_len), self.eos_token_id, dtype=np.int64)
-        current = cache[3]
-        # The mirror is valid only for the exact array this module stored; any
-        # path that replaces the window (rollback, batch filter, cache restore)
-        # stores a new array, and the window is read back from MLX instead.
-        mirror = getattr(cache, "_qwen4_exp_ple_host_window", None)
-        if mirror is not None and mirror[0] is current:
-            return mirror[1]
-        return np.asarray(current).astype(np.int64)
-
-    def take_host_inputs(self) -> Optional[tuple[np.ndarray, np.ndarray]]:
-        """Host ``(previous context, input ids)`` of the last host-hashed call, once."""
-        inputs = getattr(self, "_last_host", None)
-        object.__setattr__(self, "_last_host", None)
-        return inputs
-
-    def _call_host(self, input_ids: mx.array, cache: Optional[ArraysCache]):
-        """``__call__`` with the rows hashed on the host.
-
-        Reading the token ids waits for the step that produced them, as the
-        readback of the MLX-hashed rows did, but the hash no longer runs on the
-        GPU after that step: one GPU round trip fewer per step while the GPU is
-        idle waiting for this layer's rows.
-        """
-        ids = np.asarray(input_ids).astype(np.int64)
-        previous = self._previous_context_host(cache, ids.shape[0])
-        history = np.concatenate([previous, ids], axis=1)
-        if cache is not None:
-            window = cache.update_window(3, mx.array(history), self.context_len)
-            cache._qwen4_exp_ple_host_window = (
-                window,
-                np.ascontiguousarray(history[:, -self.context_len :]),
-            )
-        object.__setattr__(self, "_last_host", (previous, ids))
-        rows = self._ngram_indices_host(history, ids.shape[1])
-        embeddings = self.ngram_embedding.gather_host(rows)
-        return embeddings.reshape(*embeddings.shape[:-2], -1)
-
     def __call__(self, input_ids: mx.array, cache: Optional[ArraysCache]):
-        if _PLE_HOST_INDICES and hasattr(self.ngram_embedding, "gather_host"):
+        if hasattr(self.ngram_embedding, "gather_host"):
             return self._call_host(input_ids, cache)
-        object.__setattr__(self, "_last_host", None)
         input_ids = input_ids.astype(mx.int64)
         previous_context = self._previous_context(input_ids, cache)
 
@@ -5231,7 +5543,6 @@ class Qwen4ExpPLELayer(nn.Module):
             )
         # Any other table dtype would promote the residual stream to fp32.
         embeddings = self.ple_embedding(input_ids, cache).astype(hidden_states.dtype)
-        host_inputs = self.ple_embedding.take_host_inputs()
         keys = self.norm_key(
             (
                 _target_verify_linear(self.key_proj, embeddings)
@@ -5264,8 +5575,6 @@ class Qwen4ExpPLELayer(nn.Module):
                 input_ids=input_ids.astype(mx.int64),
                 conv_state=conv_state,
                 conv_inputs=normed,
-                host_history=None if host_inputs is None else host_inputs[0],
-                host_input_ids=None if host_inputs is None else host_inputs[1],
             )
         return gated_values + conv_output
 
@@ -5305,6 +5614,7 @@ class Qwen4ExpDecoderLayer(nn.Module):
         target_verify: bool = False,
         write=None,
         defer_write: bool = False,
+        attention_sink=None,
     ):
         """``write`` is the previous layer's pending (branch, gate) residual
         write onto ``hidden_states``. ``defer_write`` returns this layer's own
@@ -5329,6 +5639,8 @@ class Qwen4ExpDecoderLayer(nn.Module):
             target_verify=target_verify,
             write=write,
         )
+        if attention_sink is not None:
+            attention_sink.append(mixed)
         if self.is_linear:
             linear_attn = self["linear_attn"]
             branch = (
@@ -5372,6 +5684,9 @@ class Qwen4ExpModel(nn.Module):
         self.fa_idx = next(
             (i for i, layer in enumerate(self.layers) if not layer.is_linear), 0
         )
+        self._ple_layer_ids = tuple(
+            i for i, layer in enumerate(self.layers) if "ple" in layer
+        )
 
     def __call__(
         self,
@@ -5405,6 +5720,12 @@ class Qwen4ExpModel(nn.Module):
             ssm_mask = mask
 
         capture = set(capture_layer_ids or [])
+        # Draft layer ids name layer outputs. On Qwen4 MoE the trained feature
+        # is the next layer's mixed attention input, after its optional PLE.
+        draft_capture = False
+        if capture and self.args.model_type == "qwen4_moe_text":
+            owner = getattr(self, "_omlx_mtp_prime_host", None)
+            draft_capture = owner is not None and getattr(owner(), "_omlx_drafter", None) is not None
         target_verify = gdn_sink is not None
         # Each layer's tail residual write stays pending and is applied inside
         # the next hyper-connection norm; ``hidden_states`` is the residual
@@ -5416,6 +5737,11 @@ class Qwen4ExpModel(nn.Module):
             and hidden_states.shape[0] * hidden_states.shape[1]
             <= _EAGER_DISPATCH_MAX_ROWS
         )
+        if inputs is not None:
+            for index in self._ple_layer_ids:
+                self.layers[index]["ple"].ple_embedding.schedule_host_inputs(
+                    inputs, cache[index]
+                )
         write = None
         for index, (layer, layer_cache) in enumerate(zip(self.layers, cache)):
             layer_mask = ssm_mask if layer.is_linear else fa_mask
@@ -5429,6 +5755,7 @@ class Qwen4ExpModel(nn.Module):
                 target_verify=target_verify,
                 write=write,
                 defer_write=defer_write,
+                attention_sink=hidden_sink if draft_capture and index - 1 in capture else None,
             )
             if defer_write:
                 hidden_states, write = hidden_states[0], hidden_states[1:]
@@ -5436,7 +5763,7 @@ class Qwen4ExpModel(nn.Module):
                 index < _EAGER_DISPATCH_WARMUP or index % _EAGER_DISPATCH_EVERY == 0
             ):
                 mx.async_eval(hidden_states, *(write or ()))
-            if hidden_sink is not None and index in capture:
+            if hidden_sink is not None and not draft_capture and index in capture:
                 if write is None:
                     mixed = self.hyper_connection_mixer(
                         hidden_states, target_verify=target_verify
@@ -5478,6 +5805,12 @@ class Qwen4ExpModel(nn.Module):
             mixed = self.hyper_connection_mixer(
                 hidden_states, target_verify=target_verify
             )
+        if (
+            draft_capture
+            and len(self.layers) - 1 in capture
+            and hidden_sink is not None
+        ):
+            hidden_sink.append(mixed)
         return mixed
 
 
@@ -5672,12 +6005,24 @@ class LanguageModel(Qwen3_5LanguageModel):
     def __call__(self, inputs, inputs_embeds=None, mask=None, cache=None, **kwargs):
         return_hidden = bool(kwargs.get("return_hidden", False))
         mtp_capture = return_hidden and kwargs.get("capture_layer_ids") is None
-        if mtp_capture:
+        drafter = getattr(self, "_omlx_drafter", None)
+        scope = getattr(drafter, "scope_uids", None)
+        observe = (
+            scope
+            and not return_hidden
+            and kwargs.get("capture_layer_ids") is None
+            and inputs is not None
+            and tuple(inputs.shape) == (len(scope), 1)
+        )
+        if observe:
+            kwargs["capture_layer_ids"] = list(drafter.target_layer_ids)
+        elif mtp_capture:
             kwargs["capture_layer_ids"] = []
+        verify = return_hidden and (mtp_capture or drafter is not None)
         # One-row windows (the activation step, depth-0 cycles) have no draft to
         # reject, so they run the serial decode step rather than a verify forward.
         one_row_step = (
-            mtp_capture
+            verify
             and inputs_embeds is None
             and tuple(inputs.shape) == (1, 1)
             and cache is not None
@@ -5685,12 +6030,14 @@ class LanguageModel(Qwen3_5LanguageModel):
         )
         transaction = (
             start_speculative_cache(cache or [], inputs.shape[1])
-            if mtp_capture and not one_row_step
+            if verify and not one_row_step
             else None
         )
         step = _MTP_ONE_ROW_STEP.set(True) if one_row_step else None
         try:
             output = super().__call__(inputs, inputs_embeds, mask, cache, **kwargs)
+            if observe:
+                drafter.observe(scope, output.hidden_states)
             if mtp_capture and output.hidden_states:
                 output.hidden_states = [output.hidden_states[0]]
             output.gdn_states = transaction
@@ -5698,6 +6045,7 @@ class LanguageModel(Qwen3_5LanguageModel):
         except BaseException:
             if transaction is not None:
                 transaction.abort()
+                self._discard_ple_snapshots(cache or [])
             raise
         finally:
             if step is not None:
@@ -5820,17 +6168,6 @@ class LanguageModel(Qwen3_5LanguageModel):
         cache[3] = mx.contiguous(
             mx.take_along_axis(history, history_positions, axis=1)
         )
-        if snapshot.host_history is not None and snapshot.host_input_ids is not None:
-            host = np.concatenate([snapshot.host_history, snapshot.host_input_ids], axis=1)
-            cache._qwen4_exp_ple_host_window = (
-                cache[3],
-                np.stack(
-                    [
-                        host[row, value + 1 : value + 1 + history_len]
-                        for row, value in enumerate(values)
-                    ]
-                ),
-            )
 
         state_len = snapshot.conv_state.shape[1]
         if state_len:

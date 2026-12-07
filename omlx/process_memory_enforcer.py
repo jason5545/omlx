@@ -1411,7 +1411,9 @@ class ProcessMemoryEnforcer:
         except (TypeError, ValueError):
             return 0
 
-    def _request_scheduler_cache_reclaim(self, freed_hot: int) -> int:
+    def _request_scheduler_cache_reclaim(
+        self, freed_hot: int, relieves: bool = False
+    ) -> int:
         """Ask each scheduler to run its step-boundary Metal cache clear.
 
         Routes the reclaim through the scheduler's shipped, lock-protected,
@@ -1430,7 +1432,7 @@ class ProcessMemoryEnforcer:
         # A non-numeric reading (e.g. a wholesale-mocked mx in unit tests)
         # cannot justify a clear; _pool_bytes treats it as an empty pool.
         pool_bytes = self._pool_bytes()
-        if freed_hot <= 0 and pool_bytes <= self._POOL_RECLAIM_FLOOR:
+        if freed_hot <= 0 and pool_bytes <= self._POOL_RECLAIM_FLOOR and not relieves:
             return 0
         requested = 0
         for entry in self._engine_pool._entries.values():
@@ -1819,9 +1821,12 @@ class ProcessMemoryEnforcer:
         hard = int(ceiling * self._hard_threshold)
         # Reclaim decoded CPU images before pausing admission or evicting
         # models. Request-owned references may remain, so remeasure usage.
+        pool = 0
         if current >= soft:
+            pool = self._pool_bytes()
             dropped_images = await asyncio.to_thread(clear_image_decode_cache)
             if dropped_images:
+                pool = self._pool_bytes()
                 current = self._current_usage_bytes()
         prev_level = self._pressure_level
         # Admission may follow a dynamic ceiling, but emergency aborts must
@@ -1864,7 +1869,9 @@ class ProcessMemoryEnforcer:
             and self._pressure_reclaim_grace_polls
             < self._PRESSURE_RECLAIM_GRACE_POLLS_MAX
         ):
-            requested = self._request_scheduler_cache_reclaim(0)
+            requested = self._request_scheduler_cache_reclaim(
+                0, relieves=new_level == "hard" and current - pool < hard
+            )
             if requested:
                 self._pressure_reclaim_grace_polls += 1
                 logger.info(

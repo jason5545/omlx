@@ -122,8 +122,9 @@ final class ServerProcess: @unchecked Sendable {
     /// The connectable host — normalises `0.0.0.0` → `127.0.0.1` because
     /// `0.0.0.0` is a bind wildcard, not a connectable address.
     var host: String {
-        AppConfig.connectableHost(for: bindAddress)
+        AppConfig.connectableHost(for: bindAddress, tlsEnabled: tlsEnabled)
     }
+    private(set) var tlsEnabled: Bool
     private(set) var port: Int
     private(set) var basePath: URL
     private let runtime: PythonRuntime
@@ -135,7 +136,9 @@ final class ServerProcess: @unchecked Sendable {
     /// process so a stale resolver / spawn args can never reach a running
     /// uvicorn.
     enum ReconfigureError: Error { case serverIsLive }
-    func reconfigure(bindAddress: String? = nil, port: Int? = nil, basePath: URL? = nil) throws {
+    func reconfigure(
+        bindAddress: String? = nil, tlsEnabled: Bool? = nil, port: Int? = nil, basePath: URL? = nil
+    ) throws {
         switch state {
         case .running, .attached, .starting, .stopping, .unresponsive:
             throw ReconfigureError.serverIsLive
@@ -143,6 +146,7 @@ final class ServerProcess: @unchecked Sendable {
             break
         }
         if let bindAddress { self.bindAddress = bindAddress }
+        if let tlsEnabled { self.tlsEnabled = tlsEnabled }
         if let port { self.port = port }
         if let basePath { self.basePath = basePath }
         self.resolver = PortConflictResolver(host: self.host, port: self.port)
@@ -177,16 +181,18 @@ final class ServerProcess: @unchecked Sendable {
     init(
         runtime: PythonRuntime,
         bindAddress: String = "127.0.0.1",
+        tlsEnabled: Bool = false,
         port: Int = 8000,
         basePath: URL = ServerProcess.defaultBasePath()
     ) {
         self.runtime  = runtime
         self.bindAddress = bindAddress
+        self.tlsEnabled = tlsEnabled
         self.port     = port
         self.basePath = basePath
         self.logURL   = ServerProcess.defaultLogURL()
         self.resolver = PortConflictResolver(
-            host: AppConfig.connectableHost(for: bindAddress),
+            host: AppConfig.connectableHost(for: bindAddress, tlsEnabled: tlsEnabled),
             port: port
         )
     }
@@ -239,7 +245,7 @@ final class ServerProcess: @unchecked Sendable {
         guard (1...65535).contains(nextPort) else {
             throw StartError.invalidPort
         }
-        try reconfigure(bindAddress: nextHost, port: nextPort)
+        try reconfigure(bindAddress: nextHost, tlsEnabled: saved.tlsEnabled ?? false, port: nextPort)
 
         // Sync probe — fast enough on local connect refused.
         if resolver.isPortInUseSync() {
