@@ -13555,6 +13555,111 @@ class Scheduler:
         """Return requests already occupying scheduler capacity."""
         return len(self.running) + len(self.prefilling)
 
+    # Batch-join pricing. ``BatchKVCache.merge`` pads every row to the longest
+    # one (a B x max_length allocation, with the single-row caches still alive
+    # during the copy), and the batch is copied once more when a row leaves.
+    # A 2k-token request joining a 430k-token one took a 128 GB Mac from
+    # 62.6 GB to 118.5 GB in 15 s (2026-12-08); admission priced only the new
+    # request's own KV, 86 MB.
+    _BATCH_JOIN_MIN_CHARGE_BYTES = 1 << 30
+    _BATCH_JOIN_RESERVE_BYTES = 4 << 30
+    _BATCH_JOIN_RECHECK_S = 0.25
+
+    def _batch_join_charge(self, request: "Request") -> tuple[int, int, int]:
+        """``(bytes, rows, longest)`` for merging ``request`` into the batch.
+
+        ``bytes`` is ``(2 * rows - 1)`` resident-KV copies of the longest row:
+        ``rows`` for the padded merge and ``rows - 1`` for the copy made when
+        the first row leaves. Zero when nothing is admitted or nothing can be
+        estimated.
+        """
+        monitor = self.memory_monitor
+        if monitor is None:
+            return 0, 0, 0
+        lengths = [
+            int(getattr(r, "num_prompt_tokens", 0) or 0)
+            + int(getattr(r, "num_output_tokens", 0) or 0)
+            for r in (*self.running.values(), *self.prefilling)
+        ]
+        if not lengths:
+            return 0, 0, 0
+        own = int(getattr(request, "num_prompt_tokens", 0) or 0) + _request_count(
+            request, "requeued_output_tokens"
+        )
+        longest = max(max(lengths), own)
+        rows = len(lengths) + 1
+        try:
+            per_row = int(monitor.estimate_resident_kv_bytes(longest))
+        except Exception:  # noqa: BLE001
+            return 0, rows, longest
+        return (2 * rows - 1) * max(per_row, 0), rows, longest
+
+    def _batch_join_deferred(self, request: "Request") -> bool:
+        """Whether ``request`` must wait for the running rows to finish.
+
+        True when the padded merge would not fit under the admission line or
+        in the memory the Mac can still hand out (free, inactive and
+        speculative pages plus MLX's own buffer pool). The caller leaves the
+        request at the head of the queue; it is admitted as soon as it fits
+        or nothing else is admitted.
+        """
+        now = time.monotonic()
+        cached = getattr(self, "_batch_join_check", None)
+        if (
+            cached is not None
+            and cached[0] == request.request_id
+            and now - cached[1] < self._BATCH_JOIN_RECHECK_S
+        ):
+            return cached[2]
+
+        charge, rows, longest = self._batch_join_charge(request)
+        deferred = False
+        detail = ""
+        if charge >= self._BATCH_JOIN_MIN_CHARGE_BYTES:
+            gb = 1024**3
+            limit = self._admission_limit_bytes()
+            if limit > 0:
+                current = self._current_usage_bytes()
+                if current + charge > limit:
+                    deferred = True
+                    detail = "%.1fGB in use, admission line %.1fGB" % (
+                        current / gb,
+                        limit / gb,
+                    )
+            if not deferred:
+                try:
+                    stats = psutil_compat.get_macos_vm_stats()
+                    pool = int(mx.get_cache_memory())
+                except Exception:  # noqa: BLE001
+                    stats = None
+                    pool = 0
+                if stats:
+                    available = (
+                        stats.get("free", 0)
+                        + stats.get("inactive", 0)
+                        + stats.get("speculative", 0)
+                        + pool
+                    )
+                    if charge + self._BATCH_JOIN_RESERVE_BYTES > available:
+                        deferred = True
+                        detail = "%.1fGB available on this Mac" % (available / gb)
+            if deferred and getattr(self, "_batch_join_logged_id", None) != (
+                request.request_id
+            ):
+                self._batch_join_logged_id = request.request_id
+                logger.info(
+                    "Batch join deferred for %s: merging %d rows padded to %d "
+                    "tokens needs %.1fGB (%s); queued until running requests "
+                    "finish",
+                    request.request_id,
+                    rows,
+                    longest,
+                    charge / gb,
+                    detail,
+                )
+        self._batch_join_check = (request.request_id, now, deferred)
+        return deferred
+
     def _preflight_memory_check(
         self, request: "Request"
     ) -> "_PreflightRejection | None":
@@ -14145,6 +14250,13 @@ class Scheduler:
                     if stalled is not None:
                         rejected_outputs.append(stalled)
                     break
+
+            # Batch-join memory guard: a request that joins running rows is
+            # merged into one padded batch cache. Keep it queued (not failed)
+            # until the rows it would be padded against have finished.
+            if admitted and self._batch_join_deferred(self.waiting[0]):
+                self._clear_memory_admission_blocker(self.waiting[0].request_id)
+                break
 
             request = self.waiting[0]
             self._clear_memory_admission_blocker(request.request_id)
