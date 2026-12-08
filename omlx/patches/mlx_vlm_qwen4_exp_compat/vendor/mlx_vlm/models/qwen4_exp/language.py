@@ -2523,7 +2523,11 @@ class Qwen4ExpAttention(Qwen3_5Attention):
 
         ratio = self.indexer.compress_ratio
         grouped_scores = None
-        if 2 <= length <= 4 and (past_len + 1) // ratio > self.indexer.block_topk:
+        # Every multi-row window scores its rows in one FP32 GEMM, context-copy
+        # windows (8 or 16 rows) included. The one-row fallback below re-pools
+        # the bank and launches a scorer per row: 3.9 -> 1.9 ms per layer for
+        # 8 rows at 420k tokens, 5.7 -> 2.7 ms for 16 (M-series, f32 bank).
+        if length >= 2 and (past_len + 1) // ratio > self.indexer.block_topk:
             cache.update_indexer(raw_index_keys, text_position_ids)
             bank = cache.pooled_indexer_keys(
                 ratio,

@@ -505,7 +505,7 @@ def test_dense_masked_verify_rejects_unaligned_fused_projections():
     assert valid._fused_projections_ready(x, mx.zeros((2, 4), dtype=mx.int32)) is False
 
 
-@pytest.mark.parametrize("width", [2, 3, 4])
+@pytest.mark.parametrize("width", [2, 3, 4, 5, 8, 16])
 def test_gathered_verify_keeps_causal_rows_after_rollback(shared_prefill, width):
     attn, cache = shared_prefill(32770)
     reference = _copy_cache(cache)
