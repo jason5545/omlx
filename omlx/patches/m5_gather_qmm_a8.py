@@ -117,6 +117,8 @@ _q8_routed_failed = False
 # Threshold of routed rows M where BM=64 beats BM=32 on 256-expert Q8 MoE
 # (reduces expert weight reloads 2x once average rows/expert >= ~96).
 _Q8_BM64_MIN_ROWS = 24576
+# Weight widths the fused routed kernel decodes (it is named for Q8, its first).
+_Q8_ROUTED_BITS = (6, 8)
 
 _A8_HEADER_TEMPLATE = r"""
 using namespace metal;
@@ -998,7 +1000,8 @@ template <
     int SG,
     int ACT,
     int CONTIG_X,
-    int FUSED_QOUT>
+    int FUSED_QOUT,
+    int BITS>
 METAL_FUNC void omlx_a8_q8_routed_nax(
     const device int8_t* qa,
     const device float* sa,
@@ -1024,7 +1027,8 @@ METAL_FUNC void omlx_a8_q8_routed_nax(
     uint tl) {
   constexpr int TM = 2;
   constexpr int BN = kQ8FragN * WN;
-  constexpr int words = (kQ8Group * 8) / 32;  // 16 uint32 per GS64 group
+  // uint32 per GS64 group: 16 at Q8, 12 at Q6.
+  constexpr int words = (kQ8Group * BITS) / 32;
   constexpr bool kPair = EPI != 0;
   const int half_n = N / 2;
   const int groups = K / kQ8Group;
@@ -1173,10 +1177,24 @@ METAL_FUNC void omlx_a8_q8_routed_nax(
       uint4 wg8[4];
       STEEL_PRAGMA_UNROLL
       for (int q = 0; q < 4; ++q) {
-        const device uint32_t* w8r = ((q >> 1) ? wbase1 : wbase) +
-            (q & 1) * w_stride8 + size_t(g) * words + 4 * cx;
-        wg8[q] = *reinterpret_cast<const device uint4*>(w8r) ^
-            uint4(0x80808080u);
+        const device uint32_t* wr = ((q >> 1) ? wbase1 : wbase) +
+            (q & 1) * w_stride8 + size_t(g) * words;
+        if constexpr (BITS == 8) {
+          wg8[q] = *reinterpret_cast<const device uint4*>(wr + 4 * cx) ^
+              uint4(0x80808080u);
+        } else {
+          // Q6: the lane's 16 codes are 96 bits. Each 24-bit run holds four
+          // codes; spread them to one byte each. The codes stay unsigned, so
+          // there is no sign flip and no +128 * Ra to restore.
+          const device uint32_t* w6r = wr + 3 * cx;
+          const uint32_t w0 = w6r[0];
+          const uint32_t w1 = w6r[1];
+          const uint32_t w2 = w6r[2];
+          const uint4 run = uint4(
+              w0, (w0 >> 24) | (w1 << 8), (w1 >> 16) | (w2 << 16), w2 >> 8);
+          wg8[q] = (run & 0x3fu) | ((run & 0xfc0u) << 2) |
+              ((run & 0x3f000u) << 4) | ((run & 0xfc0000u) << 6);
+        }
       }
 
       STEEL_PRAGMA_UNROLL
@@ -1271,8 +1289,8 @@ METAL_FUNC void omlx_a8_q8_routed_nax(
         const int r = ((e & 7) >> 2);
         const float swc = float(sv[e >> 3][e & 3]);
         const float bwc = float(bv[e >> 3][e & 3]);
-        const float a0 = float(acc0[e] + (ra_i[0][r] << 7));
-        const float a1 = float(acc1[e] + (ra_i[1][r] << 7));
+        const float a0 = float(acc0[e] + (BITS == 8 ? (ra_i[0][r] << 7) : 0));
+        const float a1 = float(acc1[e] + (BITS == 8 ? (ra_i[1][r] << 7) : 0));
         Cf[0][e] = metal::fma(
             swc * s_g[0][r], a0, metal::fma(bwc, r_g[0][r], Cf[0][e]));
         Cf[1][e] = metal::fma(
@@ -1375,7 +1393,8 @@ _A8_Q8_ROUTED_SOURCE = """
         (FUSED_QOUT ? (kMetaSize > kEpiSize ? kMetaSize : kEpiSize) : kMetaSize);
     threadgroup T meta_s[kS0];
     threadgroup T meta_b[kMetaSize];
-    omlx_a8_q8_routed_nax<T, WM, WN, EPI, STAGED, SG, ACT, CONTIG_X, FUSED_QOUT>(
+    omlx_a8_q8_routed_nax<
+        T, WM, WN, EPI, STAGED, SG, ACT, CONTIG_X, FUSED_QOUT, BITS>(
         qa, sa, ra, w, scales, biases, rmap, tiles, tile_count[0],
         params[0], params[1], params[2], params[3],
         out, q_out, s_out, r_out, meta_s, meta_b,
@@ -1620,7 +1639,7 @@ def _launch(
 
 
 def _launch_q8_gate_up_fused_quant(
-    x, w, scales, biases, indices, row_map, *, bm
+    x, w, scales, biases, indices, row_map, *, bm, bits=8
 ):
     """Fused Q8 Gate+Up + SwiGLU + GS64 Stage A (zero [M, half_n] T buffer).
 
@@ -1680,6 +1699,7 @@ def _launch_q8_gate_up_fused_quant(
             ("ACT", _ACT_ROW),
             ("CONTIG_X", 0),
             ("FUSED_QOUT", 1),
+            ("BITS", bits),
         ],
         grid=((N // (32 * wn)) * 32, max_tiles * wn, wm),
         threadgroup=(32, wn, wm),
@@ -1690,7 +1710,19 @@ def _launch_q8_gate_up_fused_quant(
 
 
 def _launch_q8_down_prequant(
-    qa_h, sa_h, ra_h, w, scales, biases, indices, tiles, tile_count, bm, max_tiles, dtype
+    qa_h,
+    sa_h,
+    ra_h,
+    w,
+    scales,
+    biases,
+    indices,
+    tiles,
+    tile_count,
+    bm,
+    max_tiles,
+    dtype,
+    bits=8,
 ):
     """Q8 Down projection consuming pre-quantized sorted rows directly."""
     kernel = _get_q8_routed_kernel()
@@ -1726,6 +1758,7 @@ def _launch_q8_down_prequant(
             ("ACT", _ACT_G64),
             ("CONTIG_X", 1),
             ("FUSED_QOUT", 0),
+            ("BITS", bits),
         ],
         grid=((N // (32 * wn)) * 32, max_tiles * wn, wm),
         threadgroup=(32, wn, wm),
@@ -1823,7 +1856,7 @@ def sorted_gather_qmm_a8(
         return None
     if (
         _quant_out is not None
-        and bits == 8
+        and bits in _Q8_ROUTED_BITS
         and swiglu
         and up is None
         and swiglu_limit is None
@@ -1835,7 +1868,7 @@ def sorted_gather_qmm_a8(
     ):
         bm = 64 if int(indices.shape[0]) >= _Q8_BM64_MIN_ROWS else _BM
         res = _launch_q8_gate_up_fused_quant(
-            x, w, scales, biases, indices, row_map, bm=bm
+            x, w, scales, biases, indices, row_map, bm=bm, bits=bits
         )
         if res is not None:
             _quant_out.append(res)
@@ -2326,7 +2359,7 @@ def tag_routed_a8_modules(model, min_tokens: int) -> int:
 
 def _self_test_q8_pair(key: tuple):
     """Canary verifying the fused Q8 Gate+Up->StageA + Q8 Down pair."""
-    _, dtype, groups_gu, groups_dn, bm = key
+    _, dtype, groups_gu, groups_dn, bm, bits_gu, bits_dn = key
     k_gu = groups_gu * _GROUP
     k_dn = groups_dn * _GROUP
     try:
@@ -2342,8 +2375,8 @@ def _self_test_q8_pair(key: tuple):
         w_dn = (mx.random.normal((experts, n_dn, k_dn), key=keys[2]) * 0.05).astype(
             dtype
         )
-        gu_q = mx.quantize(w_gu, group_size=_GROUP, bits=8)
-        dn_q = mx.quantize(w_dn, group_size=_GROUP, bits=8)
+        gu_q = mx.quantize(w_gu, group_size=_GROUP, bits=bits_gu)
+        dn_q = mx.quantize(w_dn, group_size=_GROUP, bits=bits_dn)
         idx = mx.array(
             [e for e, c in enumerate(_CANARY_COUNTS) for _ in range(c)],
             dtype=mx.uint32,
@@ -2353,25 +2386,26 @@ def _self_test_q8_pair(key: tuple):
             mx.uint32
         )
         packed = _launch_q8_gate_up_fused_quant(
-            x, *gu_q, idx, rmap, bm=bm
+            x, *gu_q, idx, rmap, bm=bm, bits=bits_gu
         )
         if packed is None:
             return False
         qa_h, sa_h, ra_h, tiles, tc, bm_used, max_tiles = packed
         out = _launch_q8_down_prequant(
-            qa_h, sa_h, ra_h, *dn_q, idx, tiles, tc, bm_used, max_tiles, dtype
+            qa_h, sa_h, ra_h, *dn_q, idx, tiles, tc, bm_used, max_tiles, dtype,
+            bits=bits_dn,
         )
         if out is None:
             return False
         gu_ref = mx.gather_qmm(
             x[rmap], *gu_q, rhs_indices=idx, transpose=True,
-            group_size=_GROUP, bits=8, sorted_indices=True,
+            group_size=_GROUP, bits=bits_gu, sorted_indices=True,
         )
         g, u = mx.split(gu_ref, 2, axis=-1)
         h_ref = _nax.reference_activation(u, g)
         ref = mx.gather_qmm(
             h_ref, *dn_q, rhs_indices=idx, transpose=True,
-            group_size=_GROUP, bits=8, sorted_indices=True,
+            group_size=_GROUP, bits=bits_dn, sorted_indices=True,
         ).astype(mx.float32)
         err = mx.abs(out.astype(mx.float32) - ref).max().item()
         scale = mx.abs(ref).max().item()
@@ -2396,7 +2430,12 @@ def _down_q8_eligible(switch_mlp, dtype, half_n: int, experts: int) -> bool:
     down = switch_mlp.get("down_proj")
     if gate_up is None or down is None:
         return False
-    if gate_up.bits != 8 or down.bits != 8 or down.group_size != _GROUP or down.mode != "affine":
+    if (
+        gate_up.bits not in _Q8_ROUTED_BITS
+        or down.bits not in _Q8_ROUTED_BITS
+        or down.group_size != _GROUP
+        or down.mode != "affine"
+    ):
         return False
     if half_n % _GROUP != 0 or half_n < _GROUP:
         return False
@@ -2407,7 +2446,7 @@ def _down_q8_eligible(switch_mlp, dtype, half_n: int, experts: int) -> bool:
         return False
     if int(w.shape[0]) != experts or int(w.shape[1]) == 0 or int(w.shape[1]) % _BN != 0:
         return False
-    if int(w.shape[2]) * 32 != half_n * 8:
+    if int(w.shape[2]) * 32 != half_n * down.bits:
         return False
     return s.shape == b.shape and s.shape == (experts, int(w.shape[1]), half_n // _GROUP)
 
@@ -2459,7 +2498,15 @@ def try_routed_a8(switch_mlp, token_rows, idx, seq_len=None):
         use_q8_pair = (
             _down_q8_eligible(switch_mlp, x_tok.dtype, half_n, int(w_gu.shape[0]))
             and _nax._checked(
-                ("a8_q8_pair", x_tok.dtype, int(x_tok.shape[2]) // _GROUP, half_n // _GROUP, bm_pair),
+                (
+                    "a8_q8_pair",
+                    x_tok.dtype,
+                    int(x_tok.shape[2]) // _GROUP,
+                    half_n // _GROUP,
+                    bm_pair,
+                    gate_up.bits,
+                    switch_mlp.get("down_proj").bits,
+                ),
                 _self_test_q8_pair,
             )
         )
@@ -2494,6 +2541,7 @@ def try_routed_a8(switch_mlp, token_rows, idx, seq_len=None):
                 bm_used,
                 max_tiles,
                 x_tok.dtype,
+                bits=down.bits,
             )
             if out is not None:
                 return out

@@ -850,3 +850,95 @@ def test_q8_fused_gate_up_quant_and_down_pair_matches_a16(dtype, bm):
     mx.eval(out, ref)
     assert _relative_error(out, ref) < 0.05
 
+
+
+def _fused_pair(dtype, bits_gu, bits_dn, bm, seed):
+    tokens, idx, rmap = _routes("partial_tiles", 80, TOPK, E, seed)
+    keys = mx.random.split(mx.random.key(seed), 3)
+    x = (mx.random.normal((tokens, 1, H), key=keys[0]) * 0.5).astype(dtype)
+    w_gu = (mx.random.normal((E, 2 * INTER, H), key=keys[1]) * 0.05).astype(dtype)
+    w_dn = (mx.random.normal((E, H, INTER), key=keys[2]) * 0.05).astype(dtype)
+    gu_q = mx.quantize(w_gu, group_size=GROUP, bits=bits_gu)
+    dn_q = mx.quantize(w_dn, group_size=GROUP, bits=bits_dn)
+    packed = a8._launch_q8_gate_up_fused_quant(
+        x, *gu_q, idx, rmap, bm=bm, bits=bits_gu
+    )
+    assert packed is not None
+    qa_h, sa_h, ra_h, tiles, tc, bm_used, max_tiles = packed
+    out = a8._launch_q8_down_prequant(
+        qa_h, sa_h, ra_h, *dn_q, idx, tiles, tc, bm_used, max_tiles, dtype,
+        bits=bits_dn,
+    )
+    assert out is not None
+    return x, gu_q, dn_q, idx, rmap, (qa_h, sa_h, ra_h), out
+
+
+@needs_a8
+@pytest.mark.parametrize("dtype", [mx.bfloat16, mx.float16])
+@pytest.mark.parametrize("bits_gu,bits_dn", [(6, 6), (6, 8), (8, 6)])
+@pytest.mark.parametrize("bm", [32, 64])
+def test_fused_pair_decodes_q6_and_mixed_widths(dtype, bits_gu, bits_dn, bm):
+    x, gu_q, dn_q, idx, rmap, (qa_h, sa_h, ra_h), out = _fused_pair(
+        dtype, bits_gu, bits_dn, bm, 41 + bm + bits_gu
+    )
+    rows = int(idx.shape[0])
+    gu_ref = mx.gather_qmm(
+        x[rmap],
+        *gu_q,
+        rhs_indices=idx,
+        transpose=True,
+        group_size=GROUP,
+        bits=bits_gu,
+        sorted_indices=True,
+    )
+    g, u = mx.split(gu_ref, 2, axis=-1)
+    ref = mx.gather_qmm(
+        nax.reference_activation(u, g),
+        *dn_q,
+        rhs_indices=idx,
+        transpose=True,
+        group_size=GROUP,
+        bits=bits_dn,
+        sorted_indices=True,
+    )
+    assert _relative_error(out, ref) < 0.05
+
+    # The fused Stage A is the unfused A8 gate/up output, rounded to its own
+    # GS64 scale: at most half a quantization step away, with exact code sums.
+    h = a8.sorted_gather_qmm_a8(
+        x, *gu_q, idx, rmap, group_size=GROUP, bits=bits_gu, swiglu=True
+    )
+    assert h is not None
+    step = mx.transpose(sa_h)[:, :, None]
+    codes = qa_h.astype(mx.float32).reshape(rows, INTER // GROUP, GROUP)
+    exact = h.astype(mx.float32).reshape(rows, INTER // GROUP, GROUP)
+    off = mx.abs(codes * step - exact) / mx.maximum(step, 1e-20)
+    assert off.max().item() <= 0.5 + 1e-3
+    assert mx.array_equal(
+        mx.transpose(ra_h).astype(mx.int32),
+        qa_h.astype(mx.int32).reshape(rows, INTER // GROUP, GROUP).sum(-1),
+    ).item()
+
+
+@needs_a8
+@pytest.mark.parametrize("bits,fused", [(4, False), (6, True), (8, True)])
+def test_fused_down_runs_for_q6_and_q8_only(bits, fused, monkeypatch):
+    gate_up._ensure_call_patch()
+    sw = _tagged(_switch_glu(bits=bits))
+    x, ind = _inputs(1, 200)
+    calls = []
+    real = a8._launch_q8_down_prequant
+
+    def spy(*args, **kwargs):
+        calls.append(kwargs.get("bits"))
+        return real(*args, **kwargs)
+
+    monkeypatch.setattr(a8, "_launch_q8_down_prequant", spy)
+    out = sw(x, ind)
+    mx.eval(out)
+    assert calls == ([bits] if fused else [])
+
+    setattr(sw, a8._TAG, None)
+    ref = sw(x, ind)
+    mx.eval(ref)
+    assert _relative_error(out, ref) < 0.05
