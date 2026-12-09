@@ -287,6 +287,7 @@ def apply() -> bool:
                         )
                     _drop_mtp_state(self, "extend-reconciled")
             result = original_extend(self, batch, *args, **kwargs)
+            self._omlx_singleton_collapse_wait = None
             _drop_mtp_state(batch, "donor-extended")
             _drop_invalid_mtp_state(self, "extend")
             _drop_invalid_mtp_batch_state(self, "extend")
@@ -311,12 +312,15 @@ def apply() -> bool:
                 log_empty=True,
             )
             _mtp_park_state_for_batch(self)
+            if len(old_uids) > 1 and len(self.uids) == 1:
+                self._omlx_singleton_collapse_wait = _SINGLETON_COLLAPSE_WAIT_STEPS
             return result
 
         def scoped_next(self, *args, **kwargs):
             realign_rows = getattr(self, "_omlx_realign_rows", None)
             if callable(realign_rows):
                 realign_rows()
+            _maybe_collapse_singleton_batch(self)
             _maybe_clear_multirow_marker(self)
             model = getattr(self, "model", None)
             uids = getattr(self, "uids", ())
@@ -688,6 +692,97 @@ def _maybe_clear_multirow_marker(gen_batch: Any) -> None:
             return
     gen_batch._omlx_mtp_saw_standard_multirow_decode = False
     logger.info("MTP singleton recovery: multirow marker cleared (compact cache)")
+
+
+# Tokens a batch stays one row before its caches go back to singleton caches,
+# a second or two of decode. A second conversation whose next turn rejoins
+# within them reuses the batch bank instead of rebuilding it.
+_SINGLETON_COLLAPSE_WAIT_STEPS = 64
+
+# Batch cache types whose ``extract(0)`` is the cache a lone request decodes on.
+_SINGLETON_COLLAPSE_TYPES = frozenset({"BatchQSAKVCache"})
+
+
+def _maybe_collapse_singleton_batch(gen_batch: Any) -> None:
+    """Give the last row of a shrunken batch its singleton caches back.
+
+    A late join turns the host request's QSA caches into batch caches, and
+    they stay batch caches after the other rows finish. A one-row batch cache
+    takes none of the gathered QSA arms (the singleton arms want
+    ``QSAKVCache``, the batch arm wants two rows), so every decode and verify
+    step attends through the full-width masked path, and its bank keeps the
+    finished rows' capacity. The survivor then decodes slower and holds more
+    memory than a request that never shared a batch, until it finishes.
+
+    Runs between steps. An MTP state that still owns the cache is handed to
+    the standard step first, at its drained boundary, as before a late join;
+    MTP starts again on the singleton caches.
+    """
+    wait = getattr(gen_batch, "_omlx_singleton_collapse_wait", None)
+    if wait is None:
+        return
+    uids = getattr(gen_batch, "uids", None)
+    if uids is None or len(uids) != 1:
+        return
+    if wait > 0:
+        gen_batch._omlx_singleton_collapse_wait = wait - 1
+        return
+    caches = getattr(gen_batch, "prompt_cache", None) or []
+    rows = [
+        i
+        for i, cache in enumerate(caches)
+        if type(cache).__name__ in _SINGLETON_COLLAPSE_TYPES
+        and not cache.kv_cache.empty()
+    ]
+    if not rows:
+        gen_batch._omlx_singleton_collapse_wait = None
+        return
+    if any(caches[i].kv_cache._right_padding is not None for i in rows):
+        return
+    if getattr(gen_batch, "_omlx_mtp_batch_state", None) is not None:
+        return
+    state = getattr(gen_batch, "_omlx_mtp_state", None)
+    if state is not None and not (
+        _mtp_state_valid_for_batch(gen_batch, state)
+        and _handoff_mtp_for_late_join(gen_batch, state, "singleton-collapse")
+    ):
+        # Not at a drained boundary yet; the next step retries.
+        return
+    gen_batch._omlx_singleton_collapse_wait = None
+
+    import mlx.core as mx
+
+    from omlx.scheduler import _eval_cache_layer
+
+    started = time.perf_counter()
+    total = 0
+    try:
+        # Row views first, all layers at once: the list never mixes cache
+        # kinds, and a view is already a valid singleton cache.
+        singles = [caches[i].extract(0) for i in rows]
+        for i, single in zip(rows, singles):
+            caches[i] = single
+        del singles, single
+        # Then one layer at a time into its own buffers, sized like a restored
+        # prompt, so the batch bank is returned layer by layer.
+        for i in rows:
+            cache = caches[i]
+            tokens = int(cache.offset)
+            cache.reserve_index_capacity(tokens)
+            mx.eval(cache.reserve_prefill_capacity(tokens))
+            _eval_cache_layer(cache)
+            total += cache.nbytes
+    except Exception as exc:
+        logger.warning("Singleton recovery for uid=%s stopped: %s", uids[0], exc)
+        return
+    logger.info(
+        "Singleton recovery for uid=%s: %d QSA caches back to singleton "
+        "(%.2fGB, %.0fms)",
+        uids[0],
+        len(rows),
+        total / 1024**3,
+        (time.perf_counter() - started) * 1000.0,
+    )
 
 
 def _is_mtp_eligible(gen_batch: Any) -> bool:
@@ -4318,7 +4413,9 @@ def _park_mtp_to_standard(gen_batch: Any, state: _MtpState) -> bool:
     return True
 
 
-def _handoff_mtp_for_late_join(gen_batch: Any, state: _MtpState) -> bool:
+def _handoff_mtp_for_late_join(
+    gen_batch: Any, state: _MtpState, reason: str = "late-join-handoff"
+) -> bool:
     """Hand a singleton MTP decode to the standard step for a late join.
 
     A pending prefill can only merge into this batch through mlx-lm's
@@ -4348,8 +4445,8 @@ def _handoff_mtp_for_late_join(gen_batch: Any, state: _MtpState) -> bool:
         park_state = _mtp_park_state_for_batch(gen_batch)
         if park_state is not None:
             park_state.defer_probe()
-    state._finish_reason = "late-join-handoff"
-    _drop_mtp_state(gen_batch, "late-join-handoff", log_stats=True)
+    state._finish_reason = reason
+    _drop_mtp_state(gen_batch, reason, log_stats=True)
     return True
 
 
