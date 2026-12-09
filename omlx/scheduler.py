@@ -758,6 +758,10 @@ class _RegisteredRow(NamedTuple):
 
 _UID_ROW_REGISTRY_MAX = 4096
 _QWEN4_WIDE_PREFILL_STEP = 8192
+# Growing every cache in one eval holds each old buffer until all the new
+# ones exist. Past this much existing KV the caches grow one at a time, which
+# holds one old buffer at a time.
+_BATCH_GROW_MAX_EXISTING_BYTES = 2 << 30
 # Forced before a thinking-budget or loop-guard close. Without it a model cut
 # mid-thought keeps drafting inside its answer (GLM-5.3 oQ2e, 2026-10-08).
 # OMLX_THINKING_BUDGET_WRAPUP overrides it; an empty value turns it off.
@@ -3883,15 +3887,11 @@ class Scheduler:
             ):
                 return 0
             # Offloaded experts are streamed once per prefill forward, so a
-            # wider 8192-token step reads them fewer times; the memory guard
-            # still clamps it.
-            if self.config.moe_offload_active:
+            # wider step reads them fewer times; the memory guard still clamps it.
+            if self.config.moe_offload_active or (
+                is_nax_available() and get_system_memory() >= 64 * 1024**3
+            ):
                 return _QWEN4_WIDE_PREFILL_STEP
-            # Resident NAX hosts keep the 2048-token prefill/block grid: at
-            # L=16k step=2048 beats step=8192 with ~660 MB lower peak RAM while
-            # delivering 4x finer prefix-cache granularity (curing 0% partial-
-            # prefix cache misses on prompts <8192 tokens).
-            return 0
         except Exception:
             logger.debug("qwen4 wide prefill probe failed", exc_info=True)
         return 0
@@ -6282,7 +6282,10 @@ class Scheduler:
                 )
                 if isinstance(a, mx.array)
             )
-            can_batch_grow = (current + existing_bytes + total + floor) <= target
+            can_batch_grow = (
+                existing_bytes <= _BATCH_GROW_MAX_EXISTING_BYTES
+                and (current + existing_bytes + total + floor) <= target
+            )
 
         with mx.stream(self._stream):
             if can_batch_grow:

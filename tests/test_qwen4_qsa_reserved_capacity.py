@@ -259,3 +259,40 @@ def test_reserved_qsa_prefill_and_decode_match_unreserved_model():
         actual = model(token, cache=reserved).logits
         mx.eval(expected, actual)
         assert mx.allclose(actual, expected, atol=1e-5, rtol=1e-5).item()
+
+
+def _reserve_two_caches(monkeypatch, cap: int) -> int:
+    """Grow two caches under a roomy peak target; return the per-cache pool
+    clears, which only the one-at-a-time path performs."""
+    import omlx.scheduler as scheduler_module
+
+    clears = []
+    monkeypatch.setattr(
+        scheduler_module, "_sync_and_clear_cache", lambda stream: clears.append(1)
+    )
+    monkeypatch.setattr(scheduler_module, "_BATCH_GROW_MAX_EXISTING_BYTES", cap)
+    monkeypatch.setattr(Scheduler, "_prefill_peak_target", lambda self: 1 << 40)
+    monkeypatch.setattr(Scheduler, "_admission_charge_tokens", lambda self, n: n)
+    monkeypatch.setattr(Scheduler, "_prefill_shares_memory", lambda self, rid: False)
+    ns = SimpleNamespace(
+        _stream=mx.default_stream(mx.gpu),
+        _current_usage_bytes=lambda: 0,
+        _admission_transient_bound=lambda charge, tokens: 0,
+        _last_mlx_cache_memory_bytes=0,
+    )
+    caches = [_kv_cache_after(_STEP), _kv_cache_after(_STEP)]
+    assert Scheduler._reserve_prefill_capacity(ns, caches, 5 * _STEP - 3) == 2
+    for cache in caches:
+        assert cache.keys.shape[2] == 6 * _STEP
+        expected = mx.arange(_STEP, dtype=mx.float32)
+        assert mx.array_equal(cache.state[0].reshape(-1), expected).item()
+    return len(clears)
+
+
+def test_small_caches_grow_in_one_eval(monkeypatch):
+    assert _reserve_two_caches(monkeypatch, cap=2 << 30) == 0
+
+
+def test_large_existing_kv_grows_one_cache_at_a_time(monkeypatch):
+    # Local patch: a long conversation's caches are not all held twice at once.
+    assert _reserve_two_caches(monkeypatch, cap=0) == 2
