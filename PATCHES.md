@@ -62,6 +62,12 @@
 - Qwen4 併批縮回一列後把 QSA 快取轉回單列版本（2026-12-09）：別的請求中途併進來時，原本那個請求的 `QSAKVCache` 會轉成 `BatchQSAKVCache`，對方結束後 `filter` 只把列數縮成一列，類別不會轉回來。單列的 gathered 路徑（`_gathered_text_decode`、`_gathered_text_prefill`、row-exact verify）都要求 `type(cache) is QSAKVCache`，批次的 `_gathered_batch` 又要求至少兩列，所以一列的 `BatchQSAKVCache` 兩邊都進不去，每一步改走全寬的遮罩路徑；底層 bank 還留著已結束那一列的容量。正式環境 12/9 12:42 的實例：23.9 萬 token 的請求被一個 5 千 token 的對話併進來又離開，之後同一個請求剩下的 4,575 token 每個 MTP 週期從 34.7 ms 變 49.3 ms（多花約 53 秒），MLX 佔用多 9 GB 到請求結束，下一個請求才恢復。修法在 `omlx/patches/mlx_lm_mtp/batch_generator.py`：`patched_filter` 發現批次從多列縮成一列時設 `_omlx_singleton_collapse_wait`（`_SINGLETON_COLLAPSE_WAIT_STEPS = 64` 個 token，另一個對話的下一輪若在這段時間內又併進來，就沿用原本的 bank，不來回重建）；`patched_extend` 會清掉它；`scoped_next` 每步呼叫 `_maybe_collapse_singleton_batch`，倒數結束後先把還握著快取的 MTP 狀態在佇列排空的邊界交還給標準解碼（沿用 `_handoff_mtp_for_late_join`，多一個 `reason` 參數，log 會出現 `finish=singleton-collapse`），再把每個 `BatchQSAKVCache` 用 `extract(0)` 換成 `QSAKVCache`，一層一層 `reserve_index_capacity`、`reserve_prefill_capacity` 複製到自己的 buffer 並清緩衝池，之後 MTP 在單列快取上重新啟動。成功時 log 一行 `Singleton recovery for uid=…: N QSA caches back to singleton`。只處理 `BatchQSAKVCache`（`_SINGLETON_COLLAPSE_TYPES`），其他模型不受影響。量測（M5 Max，單一注意力層、正式模型的形狀與 8-bit 權重、23.8 萬 token 快取）：解碼一步 0.78 ms，併批後剩一列 1.62 ms，轉回後 0.77 ms；3 列的 verify 視窗 1.3 → 3.1～3.6 → 1.35 ms；轉換每層 19 ms，bank 1024 MiB 換成自己的約 500 MiB。另一個修法（把 `_gathered_batch_paddings` 的 `batch < 2` 放寬成允許一列）量到 0.95／1.40 ms，但 MTP 的 row-exact verify 仍進不去、記憶體也不會放掉，所以沒採用。測試：`tests/test_qwen4_singleton_collapse.py`（轉回後狀態與從未併批的快取逐位元相同、之後的 append 相同、倒數與 MTP 交接、真實形狀的注意力層回到 `_gathered_text_decode` 且輸出逐位元相同、小模型整份快取清單經過併批與轉回後 logits 與單獨跑一致、`GenerationBatch.filter`／`next`／`extend` 的接線）。**upstream 若自己處理**（讓一列的批次快取走 gathered 路徑，或縮回一列時轉回單列）：`test_collapsed_cache_decodes_on_the_gathered_arm_again` 裡的 `assert not arms` 會先失敗，屆時在我們的模型上重量一次，再決定拿掉這條。
 追 upstream 時，conflict 只要守住上面幾塊，其餘一律取 upstream 版本。不要留下手動改 site-packages 的最終狀態。
 
+## 2026-12-11 upstream 合併記錄（0.8.6rc1 之後 48 個 commit）
+
+- `omlx/engine_pool.py`：upstream #6253（2684c252）加了「只保留一個模型」設定（`single_model_mode`，預設關，`_unload_idle_models_except`）。本地的單一常駐（`_unload_other_models_for_single_model`）照舊無條件先跑，兩個函式並存。差別在忙碌時：upstream 讓 B 先載入、等 A 做完再由 TTL 檢查卸掉 A；本地照舊回 `ModelBusyError`。upstream 的 `TestSingleModelMode::test_busy_model_unloads_after_it_finishes` 因此改寫成 `test_busy_model_blocks_switch_until_it_finishes`。
+- glm5_next `language.py` 的 `Glm5NextMoE.__call__`：upstream 加了 oQh trellis 的 `_trellis_experts` 提前返回。順序是 `_decode_experts` → `_trellis_experts` → 本地 expert offload 的 router／shared expert 提前送出 → `switch_mlp`。
+- `Formula/omlx.rb`：upstream ccc958cb 加了 `caveats` 和不帶 custom kernel 時的安裝確認（`confirm_install_without_custom_kernel`），帶進來；`post_install_steps` 與 JANG 那一行照舊保留，upstream 的 Ruby `patch_xgrammar`／`fix_custom_kernel_rpaths` 不帶。確認只在沒裝過、又沒帶 `--with-custom-kernel` 時才問，本機一律帶，整套重裝不受影響。
+
 ## 2026-12-07 upstream 合併記錄（0.8.5 → 0.8.6rc1，59 個 commit）
 
 - upstream 吸收了三條本地 patch，從清單拿掉：
@@ -95,9 +101,9 @@ mlx-vlm pin 升到 `36494b4`（0.8.1）。這個 commit 已在 `mlx_vlm.models.g
 
 - `omlx/server.py`（sub-key policy hooks、`DEFAULT_SUB_KEY_POLICIES`；Anthropic endpoint 改用 `_prepare_anthropic_prompt` 後，仍要傳遞 `request_policy`）
 - `omlx/admin/auth.py`、`omlx/api/openai_models.py`、`omlx/settings.py`
-- `omlx/engine_pool.py`（single-model residency；不要恢復成可同時 resident 多個 model 的 admission 行為；`max_concurrent_requests_for` 給 `omlx/api/markitdown_pdf_fallback.py` 的 `_pool_concurrency_cap` 用）
+- `omlx/engine_pool.py`（single-model residency；不要恢復成可同時 resident 多個 model 的 admission 行為；upstream 的 `single_model_mode`／`_unload_idle_models_except` 並存，忙碌時仍回 `ModelBusyError`；`max_concurrent_requests_for` 給 `omlx/api/markitdown_pdf_fallback.py` 的 `_pool_concurrency_cap` 用）
 - `apps/omlx-mac/Sources/Server/ServerProcess.swift`（attach mode；upstream 的 `adoptExternal` 要導到 `attachExternal`，不要讓它直接 kill Homebrew owner；外部 server 沒有 child `Process`，成功的 `/api/status` 要能把 `.unresponsive` 還原成 `.attached`；managed child 保留 upstream 的 live-process guard，避免已退出程序的舊回應干擾自動重啟）
-- `Formula/omlx.rb`（homepage/head 要維持 jason5545；`post_install_steps` 的 xgrammar 與 custom kernel 兩段修補不要被 upstream 的 Ruby `def post_install` 蓋掉）
+- `Formula/omlx.rb`（homepage/head 要維持 jason5545；`post_install_steps` 的 xgrammar 與 custom kernel 兩段修補不要被 upstream 的 Ruby `def post_install`、`patch_xgrammar`、`fix_custom_kernel_rpaths` 蓋掉）
 - `packaging/build.py`（`_ssl_context`／`_urlopen`；不要退回裸 `urllib.request.urlretrieve`）
 - `omlx/patches/prism_jangq_compat.py`、`omlx/utils/model_loading.py`（`maybe_load_jangq_prism`、`maybe_load_jang`）、`omlx/engine/vlm.py` 與 `omlx/engine/batched.py` 的載入插入點（兩個 JANG 轉接；插入點在 custom quantization 之前，prism 要先於 JANG，順序不要顛倒）
 - `omlx/model_discovery.py`（`JANG_CONFIG_FILES`／`_jang_has_vision`；JANG 包的 modality 判定）
