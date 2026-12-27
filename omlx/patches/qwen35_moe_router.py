@@ -50,11 +50,14 @@ from functools import wraps
 
 import mlx.core as mx
 
+from . import live_rows
+
 logger = logging.getLogger(__name__)
 
 _KERNEL = None
 _ENGAGED_LOGGED = False
 _MAX_ROWS = 8
+VERIFY_MAX_ROWS = 16
 _COMBINE_KERNEL = None
 # Top-k widths whose k-sum order was checked against mlx's reduction.
 _COMBINE_TOP_K = (8, 10)
@@ -472,12 +475,17 @@ def router_gemv(weight):
     if not 64 < k < 16 * n or k % 128 or n % _GEMV_SIMDGROUPS:
         return None
     if _GEMV_KERNEL is None:
-        _GEMV_KERNEL = mx.fast.metal_kernel(
+        _GEMV_KERNEL = live_rows.kernel(
             name="omlx_qwen35_moe_router_gemv",
             input_names=["x", "w"],
             output_names=["y"],
             header=_GEMV_ROWS_HEADER,
             source=_GEMV_SOURCE,
+            row=(
+                "(int(threadgroup_position_in_grid.y) * NSG"
+                " + int(simdgroup_index_in_threadgroup)) % M"
+            ),
+            rows=live_rows.template_rows("M"),
         )
     kernel = _GEMV_KERNEL
 
@@ -578,12 +586,14 @@ def softmax_topk_rows(logits, top_k: int, max_rows: int = _MAX_ROWS):
     if not softmax_topk_eligible(logits, max_rows):
         return None
     if _SOFTMAX_TOPK_ROWS_KERNEL is None:
-        _SOFTMAX_TOPK_ROWS_KERNEL = mx.fast.metal_kernel(
+        _SOFTMAX_TOPK_ROWS_KERNEL = live_rows.kernel(
             name="omlx_qwen35_moe_router_softmax_topk_rows",
             input_names=["logits"],
             output_names=["indices", "scores"],
             header=TOPK_HEADER,
             source=_SOFTMAX_TOPK_ROWS_SOURCE,
+            row="int(threadgroup_position_in_grid.y)",
+            rows=live_rows.grid_rows(1),
         )
     lead = logits.shape[:-1]
     return _SOFTMAX_TOPK_ROWS_KERNEL(
@@ -699,7 +709,7 @@ def _ensure_vlm_verify_patch() -> None:
         if not (
             isinstance(feed_forward, Qwen3_5MoeSparseMoeBlock)
             and x.ndim == 3
-            and router_eligible(x, feed_forward.num_experts)
+            and router_eligible(x, feed_forward.num_experts, VERIFY_MAX_ROWS)
         ):
             return original(self, feed_forward, x)
         gates = mx.softmax(self._linear(feed_forward.gate, x), axis=-1, precise=True)

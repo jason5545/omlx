@@ -16,6 +16,7 @@ import pytest
 from omlx.custom_kernels.nax import is_nax_available
 from omlx.custom_kernels.trellis import codes
 from omlx.oqh.trellis import TrellisLinear
+from omlx.patches import live_rows
 from omlx.patches import mlx_vlm_qwen4_exp_compat as compat
 from omlx.patches.qwen35_verify_qmm import set_verify_qmm_armed
 from tests.test_mlx_vlm_qwen4_exp_compat import _tiny_config
@@ -1897,6 +1898,37 @@ def test_verify_forward_matches_reference_across_batched_shapes(
 
 
 @needs_metal
+@pytest.mark.parametrize("rows,live", [(8, 5), (24, 24)])
+def test_verify_rows_share_the_matrix_kernel(monkeypatch, rows, live):
+    monkeypatch.setattr(hc_fused.matrix_rows_qmm, "runs_here", lambda: True)
+    monkeypatch.setattr(hc_fused, "_nax_available", lambda: False)
+    kernel, names = hc_fused._kernel, []
+
+    def built(name, *args, **kw):
+        names.append(name)
+        return kernel(name, *args, **kw)
+
+    monkeypatch.setattr(hc_fused, "_kernel", built)
+
+    module = _module(8, use_combine=True, hidden=2048, group_size=64)
+    down = module.input_mix_weight_down
+    x = (mx.random.normal((1, rows, HC * 2048)) * 0.5).astype(mx.bfloat16)
+    assert hc_fused.compatible(module, x) == (rows <= hc_fused.MAX_ROWS)
+    set_verify_qmm_armed(True)
+    try:
+        with live_rows.window(mx.array([live]), rows):
+            mixed, _, inject = module(x, target_verify=True)
+            act = hc_fused._down_silu(down, x, rows, HC)
+    finally:
+        set_verify_qmm_armed(False)
+    exact = nn.silu(down(x) / HC), *_reference_fp32(module, x)
+    for got, want in zip((act, mixed, inject), exact, strict=True):
+        got, want = got[:, :live], want[:, :live]
+        assert mx.linalg.norm(got - want) < 0.02 * mx.linalg.norm(want)
+    assert "omlx_qwen4_hc_row_tail" in names
+
+
+@needs_metal
 def test_verify_forward_dispatch_respects_arming_and_row_exact(monkeypatch):
     module = _module(8, use_combine=True, hidden=2048, group_size=64)
     width = HC * 2048
@@ -2003,3 +2035,30 @@ def test_q8_a8_nax_prefill_matches_reference(rows, with_write, use_combine):
     cos = float((a * b).sum() / (mx.sqrt((a * a).sum()) * mx.sqrt((b * b).sum())))
     assert cos > 0.9998
 
+
+
+@pytest.mark.skipif(not mx.metal.is_available(), reason="requires Metal")
+@pytest.mark.parametrize("live", [1, 2, 5, 8])
+@pytest.mark.parametrize("with_write", [False, True])
+def test_live_window_rows_keep_verify_bits(live, with_write):
+    mx.random.seed(20261211)
+    module = _module(4)
+    x = (mx.random.normal((1, 8, WIDTH)) * 0.5).astype(mx.bfloat16)
+    branch = (mx.random.normal((1, 8, HIDDEN)) * 0.5).astype(mx.bfloat16)
+    gate = mx.random.uniform(shape=(1, 8, HC)).astype(mx.bfloat16)
+    mx.eval(module.parameters(), x, branch, gate)
+
+    def run(rows):
+        write = (branch[:, :rows], gate[:, :rows]) if with_write else None
+        out = hc_fused.verify_forward(module, x[:, :rows], write=write)
+        assert out is not None
+        out = [a for a in out if isinstance(a, mx.array) and a.shape[1] == rows]
+        mx.eval(out)
+        return out
+
+    want = run(live)
+    with live_rows.window(mx.array([live], dtype=mx.uint32), 8):
+        got = run(8)
+    assert len(got) == len(want) > 0
+    for a, b in zip(got, want, strict=True):
+        assert mx.array_equal(a[:, :live], b).item()

@@ -149,7 +149,7 @@ def _proc(**kw):
     args = dict(
         think_end_token_ids=[END],
         budget=4,
-        think_start_token_id=START,
+        think_start_token_ids=[START],
         leading_token_ids=[NL],
         trailing_token_ids=[NL],
         token_to_piece=lambda t: pieces.get(t, b"w"),
@@ -337,7 +337,6 @@ class TestSchedulerWiring:
             "_get_think_token_id",
             "_get_output_parser_thinking_end_text",
             "_encode_thinking_marker",
-            "_token_piece_to_bytes",
             "_resolve_output_parser_thinking_trailing_ids",
             "_resolve_think_end_token_ids",
             "_build_sampler_and_processors",
@@ -464,7 +463,7 @@ def _idle_proc(rng):
     return ThinkingBudgetProcessor(
         think_end_token_ids=rng.choice(([END], [END, NL])),
         budget=budget,
-        think_start_token_id=START,
+        think_start_token_ids=[START],
         start_in_thinking=rng.random() < 0.8,
         token_to_piece=lambda t: pieces.get(t, b"x"),
         wrapup_token_ids=WRAP if budget else None,
@@ -526,7 +525,7 @@ def test_inert_for_without_a_budget_does_not_raise():
     proc = ThinkingBudgetProcessor(
         think_end_token_ids=[END],
         budget=None,
-        think_start_token_id=START,
+        think_start_token_ids=[START],
         loop_detector=RepetitionDetector(n=4, window=24, min_tokens=8, threshold=0.4),
     )
     logits = mx.zeros((1, 128))

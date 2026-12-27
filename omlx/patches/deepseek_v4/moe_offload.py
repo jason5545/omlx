@@ -713,6 +713,9 @@ class OffloadedSwitchGLU(nn.Module):
             and _io_pool() is not None
         )
 
+    def projections(self):
+        return self.cache.glu.projections()
+
     def _forward_expert_major(self, flat_x: mx.array, ids: list[int], k: int):
         """Routes grouped by expert, cut into chunks of ``capacity`` experts.
 

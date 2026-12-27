@@ -66,7 +66,7 @@ def _processor(seed):
     return ThinkingBudgetProcessor(
         think_end_token_ids=[END],
         budget=rng.choice((None, 140, 200)),
-        think_start_token_id=START,
+        think_start_token_ids=[START],
         token_to_piece=lambda t: PIECES.get(t, b"x"),
         wrapup_token_ids=WRAP,
         boundary_grace=rng.choice((0, 3)),
