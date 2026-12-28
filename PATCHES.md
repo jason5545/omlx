@@ -62,6 +62,12 @@
 - Qwen4 併批縮回一列後把 QSA 快取轉回單列版本（2026-12-09）：別的請求中途併進來時，原本那個請求的 `QSAKVCache` 會轉成 `BatchQSAKVCache`，對方結束後 `filter` 只把列數縮成一列，類別不會轉回來。單列的 gathered 路徑（`_gathered_text_decode`、`_gathered_text_prefill`、row-exact verify）都要求 `type(cache) is QSAKVCache`，批次的 `_gathered_batch` 又要求至少兩列，所以一列的 `BatchQSAKVCache` 兩邊都進不去，每一步改走全寬的遮罩路徑；底層 bank 還留著已結束那一列的容量。正式環境 12/9 12:42 的實例：23.9 萬 token 的請求被一個 5 千 token 的對話併進來又離開，之後同一個請求剩下的 4,575 token 每個 MTP 週期從 34.7 ms 變 49.3 ms（多花約 53 秒），MLX 佔用多 9 GB 到請求結束，下一個請求才恢復。修法在 `omlx/patches/mlx_lm_mtp/batch_generator.py`：`patched_filter` 發現批次從多列縮成一列時設 `_omlx_singleton_collapse_wait`（`_SINGLETON_COLLAPSE_WAIT_STEPS = 64` 個 token，另一個對話的下一輪若在這段時間內又併進來，就沿用原本的 bank，不來回重建）；`patched_extend` 會清掉它；`scoped_next` 每步呼叫 `_maybe_collapse_singleton_batch`，倒數結束後先把還握著快取的 MTP 狀態在佇列排空的邊界交還給標準解碼（沿用 `_handoff_mtp_for_late_join`，多一個 `reason` 參數，log 會出現 `finish=singleton-collapse`），再把每個 `BatchQSAKVCache` 用 `extract(0)` 換成 `QSAKVCache`，一層一層 `reserve_index_capacity`、`reserve_prefill_capacity` 複製到自己的 buffer 並清緩衝池，之後 MTP 在單列快取上重新啟動。成功時 log 一行 `Singleton recovery for uid=…: N QSA caches back to singleton`。只處理 `BatchQSAKVCache`（`_SINGLETON_COLLAPSE_TYPES`），其他模型不受影響。量測（M5 Max，單一注意力層、正式模型的形狀與 8-bit 權重、23.8 萬 token 快取）：解碼一步 0.78 ms，併批後剩一列 1.62 ms，轉回後 0.77 ms；3 列的 verify 視窗 1.3 → 3.1～3.6 → 1.35 ms；轉換每層 19 ms，bank 1024 MiB 換成自己的約 500 MiB。另一個修法（把 `_gathered_batch_paddings` 的 `batch < 2` 放寬成允許一列）量到 0.95／1.40 ms，但 MTP 的 row-exact verify 仍進不去、記憶體也不會放掉，所以沒採用。測試：`tests/test_qwen4_singleton_collapse.py`（轉回後狀態與從未併批的快取逐位元相同、之後的 append 相同、倒數與 MTP 交接、真實形狀的注意力層回到 `_gathered_text_decode` 且輸出逐位元相同、小模型整份快取清單經過併批與轉回後 logits 與單獨跑一致、`GenerationBatch.filter`／`next`／`extend` 的接線）。**upstream 若自己處理**（讓一列的批次快取走 gathered 路徑，或縮回一列時轉回單列）：`test_collapsed_cache_decodes_on_the_gathered_arm_again` 裡的 `assert not arms` 會先失敗，屆時在我們的模型上重量一次，再決定拿掉這條。
 追 upstream 時，conflict 只要守住上面幾塊，其餘一律取 upstream 版本。不要留下手動改 site-packages 的最終狀態。
 
+## 2026-12-28 upstream 合併記錄（0.8.10.dev1，78 個 commit）
+
+- 合併至 `2aa6f365`，含 Hy4.1 Flash 的 DFly2.1（#7000）與騰訊原版 INT4 載入（#7168）。Formula 只更新 Metal 編譯器錯誤訊息中的安裝指令，保留 fork 的 HEAD、JANG 與安裝後修補。
+- `engine_pool.py` 同時保留生圖的實測記憶體峰值與 Mistral Large 5 的專家權重壓縮估算，兩者各用自己的模型條件。
+- `scheduler.py` 採用上游 Mistral Large 5 的預填充分支，保留常駐 Qwen4 在 64 GB 以上 NAX 主機上的 8192 步長、批次擴充上限與思考收尾。GLM-5.3 卸載專家時仍按稀疏 MLA 支援情況使用 4096 或 2048。對應的本地回歸測試沿用上游 #4601 更名後的 `custom_kernels.attention.fast`。
+
 ## 2026-12-27 upstream 合併記錄（0.8.9，306 個 commit）
 
 - MLX 升到 0.33.0，mlx-audio 換成 `a6fd88e`。Formula 保留 fork 的 HEAD、JANG 與 post-install 修補，採用上游的 Xcode 建置依賴與 `preserve_rpath`。
