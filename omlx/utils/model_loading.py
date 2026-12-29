@@ -1151,6 +1151,14 @@ def maybe_apply_pre_load_patches(
                 set_mtp_depth(max(4, int(depth or 4)))
             elif depth:
                 set_mtp_depth(int(depth))
+            elif (
+                model_type == "hy_v4_flash"
+                and config.get("dfly_block_size") == 8
+                and config.get("dfly_enable_logit_correction")
+                and config.get("dfly_sample_from_anchor")
+            ):
+                # Five DFly2.1 drafts plus the anchor fit Hy4's six-row short verify.
+                set_mtp_depth(5)
             elif model_type.startswith("nemotron_h"):
                 # The stock nemotron_h head is depth-1 trained; the adaptive
                 # controller's exploration costs ~10% throughput vs fixed

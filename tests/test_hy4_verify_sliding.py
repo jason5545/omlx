@@ -58,7 +58,9 @@ def test_sliding_values_match_stock_with_mask_and_sinks(monkeypatch, rows, full_
 
 
 @pytest.mark.parametrize("cursor", [139, 512])
-@pytest.mark.parametrize("rows,accepted", [(2, 1), (4, 1), (6, 4)])
+@pytest.mark.parametrize(
+    "rows,accepted", [(2, 1), (4, 1), (5, 1), (5, 4), (6, 1), (6, 2), (6, 4)]
+)
 def test_sliding_append_and_undo_use_the_stock_layout(cursor, rows, accepted):
     if not mx.metal.is_available():
         pytest.skip("needs Metal")

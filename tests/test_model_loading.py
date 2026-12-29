@@ -27,6 +27,7 @@ from transformers import AutoProcessor, AutoTokenizer, PreTrainedTokenizerFast
 from transformers.models.llava.image_processing_pil_llava import LlavaImageProcessorPil
 
 from omlx.models.vlm import VLMModelAdapter
+from omlx.patches import mlx_lm_mtp
 from omlx.patches.trusted_remote_code import TRUSTED_REMOTE_CODE
 from omlx.utils import model_loading
 from omlx.utils.model_loading import (
@@ -331,6 +332,12 @@ class TestParoquantDispatch:
         assert captured["called"] is True
 
 
+def _stub_mtp(monkeypatch):
+    monkeypatch.setattr(mlx_lm_mtp, "set_mtp_active", MagicMock())
+    monkeypatch.setattr(mlx_lm_mtp, "set_mtp_depth", MagicMock())
+    monkeypatch.setattr(mlx_lm_mtp, "apply_mlx_lm_mtp_patch", lambda: True)
+
+
 class TestLlama4PreLoadDispatch:
     @pytest.mark.parametrize(
         "body",
@@ -341,11 +348,7 @@ class TestLlama4PreLoadDispatch:
     )
     def test_llama4_attention_patch_applies(self, tmp_path, monkeypatch, body):
         monkeypatch.setattr(model_loading, "_patch_mlx_lm_load_config", lambda: None)
-        monkeypatch.setitem(
-            sys.modules,
-            "omlx.patches.mlx_lm_mtp",
-            MagicMock(set_mtp_active=MagicMock()),
-        )
+        _stub_mtp(monkeypatch)
         apply_mock = MagicMock(return_value=True)
         monkeypatch.setitem(
             sys.modules,
@@ -413,14 +416,7 @@ class TestVlmMtpPreLoadDispatch:
         )
         # Side-step the real mlx-lm load_config monkey-patch.
         monkeypatch.setattr(model_loading, "_patch_mlx_lm_load_config", lambda: None)
-        monkeypatch.setitem(
-            sys.modules,
-            "omlx.patches.mlx_lm_mtp",
-            MagicMock(
-                set_mtp_active=MagicMock(),
-                apply_mlx_lm_mtp_patch=MagicMock(return_value=True),
-            ),
-        )
+        _stub_mtp(monkeypatch)
         monkeypatch.setitem(
             sys.modules,
             "omlx.patches.mlx_vlm_mtp",
@@ -684,6 +680,43 @@ class TestVlmMtpPreLoadDispatch:
         stub.set_mtp_depth.assert_called_once_with(2, fixed=True)
 
     @pytest.mark.parametrize(
+        ("model_type", "block", "logit", "depth", "fixed", "expected"),
+        [
+            ("hy_v4_flash", 8, True, None, None, 5),
+            ("hy_v4_flash", 8, True, 3, None, 3),
+            ("hy_v4_flash", 8, True, 4, None, 4),
+            ("hy_v4_flash", 8, True, 5, 2, 2),
+            ("hy_v4_flash", 6, False, None, None, 3),
+            ("hy_v4_vl", 8, True, None, None, 3),
+        ],
+    )
+    def test_hy4_flash_draft_depth(
+        self, tmp_path, monkeypatch, model_type, block, logit, depth, fixed, expected
+    ):
+        self._stub_patches(monkeypatch)
+        monkeypatch.setitem(sys.modules, "omlx.patches.hy_v4", MagicMock())
+        config = {
+            "model_type": model_type,
+            "dfly_num_hidden_layers": 5,
+            "dfly_block_size": block,
+            "dfly_enable_logit_correction": logit,
+            "dfly_sample_from_anchor": logit,
+            "text_config": {},
+        }
+        path = _write_config(tmp_path, json.dumps(config))
+        _write_mtp_index(tmp_path, has_mtp=True)
+        settings = types.SimpleNamespace(
+            mtp_enabled=True, mtp_adaptive_max_depth=depth, mtp_fixed_depth=fixed
+        )
+
+        maybe_apply_pre_load_patches(path, model_settings=settings, for_vlm=True)
+
+        if fixed:
+            mlx_lm_mtp.set_mtp_depth.assert_called_once_with(expected, fixed=True)
+        else:
+            mlx_lm_mtp.set_mtp_depth.assert_called_once_with(expected)
+
+    @pytest.mark.parametrize(
         ("nax", "depth", "expected"),
         [(True, None, 4), (False, None, 3), (True, 3, 3), (True, 5, 5), (True, 6, 6)],
     )
@@ -819,8 +852,7 @@ class TestSpeculativeBackendLog:
     @staticmethod
     def _load(tmp_path, monkeypatch, *, has_mtp: bool) -> None:
         monkeypatch.setattr(model_loading, "_patch_mlx_lm_load_config", lambda: None)
-        stub = MagicMock(apply_mlx_lm_mtp_patch=MagicMock(return_value=True))
-        monkeypatch.setitem(sys.modules, "omlx.patches.mlx_lm_mtp", stub)
+        _stub_mtp(monkeypatch)
         path = _write_config(
             tmp_path, '{"model_type": "qwen3_5", "num_nextn_predict_layers": 1}'
         )
