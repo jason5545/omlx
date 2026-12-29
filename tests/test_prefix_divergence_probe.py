@@ -3,13 +3,19 @@
 
 import logging
 from collections import deque
+from concurrent.futures import Future
 from types import SimpleNamespace
 from unittest.mock import MagicMock
 
+import mlx.core as mx
 import pytest
 from mlx_lm.models.cache import ArraysCache, KVCache, RotatingKVCache
+from tokenizers import Tokenizer, decoders, models, pre_tokenizers
 
-from omlx.scheduler import Scheduler, _CacheKeys
+from omlx.cache.paged_cache import compute_block_hash
+from omlx.cache.paged_ssd_cache import PagedSSDCacheManager
+from omlx.request import Request, SamplingParams
+from omlx.scheduler import Scheduler, _CacheKeys, _InflightStoreInfo
 
 _TEXT_ONLY = _CacheKeys(None, None, None)
 
@@ -37,6 +43,190 @@ def _request(prompt_ids, cached_tokens=0, request_id="req-new", keys=_TEXT_ONLY)
         vlm_extra_key_token_start_for_cache=keys.extra_key_token_start,
         vlm_extra_key_ranges_for_cache=keys.extra_key_ranges,
     )
+
+
+_HEADER = (
+    "<｜hy_start:opensource｜>assistant<｜hy_middle:opensource｜><think:opensource>"
+)
+_END = "<｜hy_end:opensource｜>"
+
+
+@pytest.fixture
+def hy_replay(tmp_path):
+    vocab = {c: i for i, c in enumerate(sorted(pre_tokenizers.ByteLevel.alphabet()))}
+    vocab[".Ċ"] = len(vocab)
+    tokenizer = Tokenizer(models.BPE(vocab, [(".", "Ċ")]))
+    tokenizer.pre_tokenizer = pre_tokenizers.ByteLevel(
+        add_prefix_space=False, use_regex=False
+    )
+    tokenizer.decoder = decoders.ByteLevel()
+    tokenizer.add_tokens(
+        [
+            "<｜hy_start:opensource｜>",
+            "<｜hy_middle:opensource｜>",
+            _END,
+            "<think:opensource>",
+        ]
+    )
+
+    def encode(text, **kwargs):
+        return tokenizer.encode(text, add_special_tokens=False).ids
+
+    sched = _make_scheduler(32)
+    sched.model = SimpleNamespace(
+        model_type="hy_v4_flash", args=SimpleNamespace(max_position_embeddings=8192)
+    )
+    sched.tokenizer = SimpleNamespace(backend_tokenizer=tokenizer, encode=encode)
+    sched.config.max_num_seqs = 1
+    sched.config.model_name = "hy"
+    sched.paged_cache_manager = SimpleNamespace(cache_revision="rev")
+    sched.block_aware_cache = object()
+    sched.paged_ssd_cache_manager = PagedSSDCacheManager(
+        tmp_path, 1024**3, expected_block_size=32
+    )
+    sched._detect_boundary_snapshot_need = lambda: True
+    sched.moe_offload_stats = None
+    sched._inflight_store_info = {}
+    sched._inflight_store_futures = {}
+    sched.waiting = deque()
+    sched.requests = {}
+    sched._hy4_replay = None
+    try:
+        yield sched, encode
+    finally:
+        sched.paged_ssd_cache_manager.close()
+
+
+def _save_history(sched, ids, extra_keys=None):
+    parent = None
+    for start in range(0, len(ids), 32):
+        part = ids[start : start + 32]
+        key = compute_block_hash(
+            parent, part, extra_keys, model_name="hy", cache_revision="rev"
+        )
+        manager = sched.paged_ssd_cache_manager
+        state = mx.array(part, dtype=mx.int32).reshape(1, 1, -1, 1)
+        assert manager.save_block(
+            key,
+            [("__cache_list__", [(state, state)] * 3)],
+            len(part),
+            model_name="hy",
+            layer_cache_types=["CacheList"],
+            parent_hash=parent,
+            tail_terminal=len(part) < 32,
+        )
+        parent = key
+    return key
+
+
+def _admit(sched, ids, limit=4096, **kwargs):
+    request = Request("hy", ids, SamplingParams(), prompt_token_limit=limit, **kwargs)
+    sched.add_request(request)
+    assert request.num_prompt_tokens == len(request.prompt_token_ids)
+    sched.requests.clear()
+    sched.waiting.clear()
+    return request.prompt_token_ids
+
+
+def test_hy4_replays_longest_matching_history_after_reload(hy_replay, tmp_path):
+    sched, encode = hy_replay
+    split = (encode(".") + encode("\n")) * 100
+    first = encode(_HEADER) + split + encode(_END)
+    second = first + encode("next" + _HEADER) + split + encode(_END)
+    _save_history(sched, first)
+    _save_history(sched, second)
+    prompt = encode((_HEADER + ".\n" * 100 + _END + "next") * 2 + _HEADER)
+    expected = second + encode("next" + _HEADER)
+    assert _admit(sched, prompt) == expected
+    sched.paged_ssd_cache_manager.close()
+    sched.paged_ssd_cache_manager = PagedSSDCacheManager(
+        tmp_path, 1024**3, expected_block_size=32
+    )
+    sched._hy4_replay = None
+    assert _admit(sched, prompt) == expected
+    sched.paged_cache_manager.cache_revision = "other"
+    assert _admit(sched, prompt) == prompt
+
+
+def test_hy4_replays_only_at_shared_token_boundaries(hy_replay):
+    sched, encode = hy_replay
+    start = encode(_HEADER)
+    padding = encode("x") * (31 - len(start))
+    first = start + padding + encode(".")
+    prompt = start + padding + encode(".\n" + _END + "next")
+    _save_history(sched, first)
+    assert _admit(sched, prompt) == prompt
+    _save_history(sched, first + encode("\n" + _END))
+    assert _admit(sched, prompt) == first + encode("\n" + _END + "next")
+
+
+def test_hy4_pending_reply_precedes_cache_freshness_lookup(hy_replay):
+    sched, encode = hy_replay
+    prefix = encode(_HEADER) + encode(".") + encode("\n")
+    sched._inflight_store_info["unknown"] = _InflightStoreInfo(tokens=[999999])
+    sched._inflight_store_futures["unknown"] = Future()
+    sched._inflight_store_info["previous"] = _InflightStoreInfo(tokens=prefix)
+    sched._inflight_store_futures["previous"] = Future()
+    prompt = encode(_HEADER + ".\n" + _END + _HEADER)
+    assert _admit(sched, prompt) == prefix + encode(_END + _HEADER)
+    assert _admit(sched, prompt, limit=len(prompt)) == prompt
+    assert _admit(sched, prompt, bypass_prefix_cache=True) == prompt
+    assert _admit(sched, prompt, adapter="other") == prompt
+    assert _admit(sched, prompt, vlm_cache_key_ranges=[(1, "image")]) == prompt
+    assert _admit(sched, prompt, vlm_inputs_embeds=object()) == prompt
+    assert _admit(sched, prompt, vlm_extra_kwargs={"position_ids": [0]}) == prompt
+    sched.model.model_type = "qwen4_exp"
+    assert _admit(sched, prompt) == prompt
+    sched.model.model_type = "hy_v4_flash"
+    sched._inflight_store_futures["previous"].cancel()
+    assert _admit(sched, prompt) == prompt
+
+
+def test_hy4_replay_keeps_exact_branch_and_generation_room(hy_replay):
+    sched, encode = hy_replay
+    split = encode(_HEADER) + encode(".") + encode("\n" + _END)
+    rendered = encode(_HEADER + ".\n" + _END)
+    prompt = rendered + encode(_HEADER)
+    _save_history(sched, split)
+    sched.model.args.max_position_embeddings = len(prompt) + SamplingParams().max_tokens
+    assert _admit(sched, prompt) == prompt
+    sched.model.args.max_position_embeddings += 1
+    assert _admit(sched, prompt) == split + encode(_HEADER)
+    _save_history(sched, rendered)
+    assert _admit(sched, prompt) == prompt
+
+
+def test_hy4_replay_checks_text_roles_and_control_tokens(hy_replay):
+    sched, encode = hy_replay
+    split = encode(".") + encode("\n")
+    prompt = encode(_HEADER + ".\n" + _END + _HEADER)
+    _save_history(sched, encode(_HEADER) + split + encode(_END), ("image",))
+    assert _admit(sched, prompt) == prompt
+    _save_history(sched, encode(_HEADER) + split + encode(_END))
+    edited = encode(_HEADER + ". " + _END + _HEADER)
+    assert _admit(sched, edited) == edited
+    other = encode(".\n" + _HEADER + "same" + _END + _HEADER)
+    _save_history(sched, split + encode(_HEADER + "same" + _END))
+    assert _admit(sched, other) == other
+    literal = [token for char in "<think:opensource>" for token in encode(char)]
+    control = encode("<think:opensource>")
+    _save_history(sched, encode(_HEADER) + literal + encode(_END))
+    tagged = encode(_HEADER) + control + encode(_END + _HEADER)
+    assert _admit(sched, tagged) == tagged
+    nested = encode(_HEADER + "<｜hy_start:opensource｜>user<｜hy_middle:opensource｜>")
+    _save_history(sched, nested + split + encode(_END))
+    malformed = nested + encode(".\n" + _END + _HEADER)
+    assert _admit(sched, malformed) == malformed
+
+
+def test_hy4_replay_forgets_evicted_branches(hy_replay):
+    sched, encode = hy_replay
+    split = encode(_HEADER) + encode(".") + encode("\n" + _END)
+    key = _save_history(sched, split)
+    prompt = encode(_HEADER + ".\n" + _END + _HEADER)
+    assert _admit(sched, prompt) == split + encode(_HEADER)
+    sched.paged_ssd_cache_manager.delete_block(key)
+    assert _admit(sched, prompt) == prompt
 
 
 class TestCommonPrefixLen:

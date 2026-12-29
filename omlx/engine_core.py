@@ -821,6 +821,7 @@ class EngineCore:
         tools: list[dict[str, Any]] | None = None,
         bypass_prefix_cache: bool = False,
         adapter: str | None = None,
+        prompt_token_limit: int | None = None,
     ) -> str:
         """
         Add a request for processing.
@@ -862,6 +863,7 @@ class EngineCore:
             vlm_cache_key_ranges=vlm_cache_key_ranges,
             skip_cache_store=skip_cache_store,
             bypass_prefix_cache=bypass_prefix_cache,
+            prompt_token_limit=prompt_token_limit,
             preserve_reasoning=preserve_reasoning,
             benchmark_trace=benchmark_trace,
             benchmark_ane_sequence_length=benchmark_ane_sequence_length,

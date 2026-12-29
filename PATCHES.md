@@ -10,7 +10,7 @@
 
 ## 保留的本地改動
 
-自 0.6.3rc1 merge 起，這個 fork 盡量貼齊 upstream，只保留四十三個本地功能；其他一律 follow upstream（舊的 VLM/MTP、MTPLX、thinking-budget patch stack 已整批丟棄，存在 `backup/pre-upstream-merge` 分支僅供查閱，不要回移植）：
+自 0.6.3rc1 merge 起，這個 fork 盡量貼齊 upstream，只保留四十四個本地功能；其他一律 follow upstream（舊的 VLM/MTP、MTPLX、thinking-budget patch stack 已整批丟棄，存在 `backup/pre-upstream-merge` 分支僅供查閱，不要回移植）：
 
 - API sub-key 可以套 request policy（`identify_api_key` → `DEFAULT_SUB_KEY_POLICIES`）。`voco` 預設是 `max_context_window<=16384` 且 `enable_thinking=false`。有接的端點：`/v1/completions`、`/v1/chat/completions`、`/v1/messages`、`/v1/responses`、`/v1/decisions`（decisions 的讀出一律關 thinking，所以只有 `max_context_window` 有作用；decision model 走自己的 encoder，不套）。追 upstream 時新的推論端點要記得接。相關檔案：`omlx/server.py`、`omlx/admin/auth.py`、`omlx/api/openai_models.py`、`omlx/settings.py`。測試：`tests/test_context_window.py` 的 `TestRequestPolicy`、`tests/integration/test_server_endpoints.py` 的 `test_decisions_sub_key_*`。
 - Mac app attach mode：`8000` 上已有健康 oMLX server 時 app 直接 attach，不顯示 port conflict；細節見下面 Mac app 章節。相關檔案：`apps/omlx-mac/Sources/Server/ServerProcess.swift` 等 6 個 Swift 檔。
@@ -62,6 +62,8 @@
 - Qwen4 併批縮回一列後把 QSA 快取轉回單列版本（2026-12-09）：別的請求中途併進來時，原本那個請求的 `QSAKVCache` 會轉成 `BatchQSAKVCache`，對方結束後 `filter` 只把列數縮成一列，類別不會轉回來。單列的 gathered 路徑（`_gathered_text_decode`、`_gathered_text_prefill`、row-exact verify）都要求 `type(cache) is QSAKVCache`，批次的 `_gathered_batch` 又要求至少兩列，所以一列的 `BatchQSAKVCache` 兩邊都進不去，每一步改走全寬的遮罩路徑；底層 bank 還留著已結束那一列的容量。正式環境 12/9 12:42 的實例：23.9 萬 token 的請求被一個 5 千 token 的對話併進來又離開，之後同一個請求剩下的 4,575 token 每個 MTP 週期從 34.7 ms 變 49.3 ms（多花約 53 秒），MLX 佔用多 9 GB 到請求結束，下一個請求才恢復。修法在 `omlx/patches/mlx_lm_mtp/batch_generator.py`：`patched_filter` 發現批次從多列縮成一列時設 `_omlx_singleton_collapse_wait`（`_SINGLETON_COLLAPSE_WAIT_STEPS = 64` 個 token，另一個對話的下一輪若在這段時間內又併進來，就沿用原本的 bank，不來回重建）；`patched_extend` 會清掉它；`scoped_next` 每步呼叫 `_maybe_collapse_singleton_batch`，倒數結束後先把還握著快取的 MTP 狀態在佇列排空的邊界交還給標準解碼（沿用 `_handoff_mtp_for_late_join`，多一個 `reason` 參數，log 會出現 `finish=singleton-collapse`），再把每個 `BatchQSAKVCache` 用 `extract(0)` 換成 `QSAKVCache`，一層一層 `reserve_index_capacity`、`reserve_prefill_capacity` 複製到自己的 buffer 並清緩衝池，之後 MTP 在單列快取上重新啟動。成功時 log 一行 `Singleton recovery for uid=…: N QSA caches back to singleton`。只處理 `BatchQSAKVCache`（`_SINGLETON_COLLAPSE_TYPES`），其他模型不受影響。量測（M5 Max，單一注意力層、正式模型的形狀與 8-bit 權重、23.8 萬 token 快取）：解碼一步 0.78 ms，併批後剩一列 1.62 ms，轉回後 0.77 ms；3 列的 verify 視窗 1.3 → 3.1～3.6 → 1.35 ms；轉換每層 19 ms，bank 1024 MiB 換成自己的約 500 MiB。另一個修法（把 `_gathered_batch_paddings` 的 `batch < 2` 放寬成允許一列）量到 0.95／1.40 ms，但 MTP 的 row-exact verify 仍進不去、記憶體也不會放掉，所以沒採用。測試：`tests/test_qwen4_singleton_collapse.py`（轉回後狀態與從未併批的快取逐位元相同、之後的 append 相同、倒數與 MTP 交接、真實形狀的注意力層回到 `_gathered_text_decode` 且輸出逐位元相同、小模型整份快取清單經過併批與轉回後 logits 與單獨跑一致、`GenerationBatch.filter`／`next`／`extend` 的接線）。**upstream 若自己處理**（讓一列的批次快取走 gathered 路徑，或縮回一列時轉回單列）：`test_collapsed_cache_decodes_on_the_gathered_arm_again` 裡的 `assert not arms` 會先失敗，屆時在我們的模型上重量一次，再決定拿掉這條。
 - Hy4.1 Flash 的 Lightning MTP 自適應深度（2026-12-29）。`omlx/utils/model_loading.py` 對使用 DFly2.1 的 `hy_v4_flash`（8 格、從起始列取樣且有 logit 修正）將預設上限從 3 調到 5。5 個草稿 token 加上起始列，剛好落在現有短驗證的 6 列上限。深度仍隨接受情形調整，明確指定的固定深度或自適應上限優先。舊版 DFly2 沿用原預設。`tests/test_model_loading.py` 的 `test_hy4_flash_draft_depth` 檢查模型和深度設定，`tests/test_hy4_verify_sliding.py` 的 `test_sliding_append_and_undo_use_the_stock_layout` 檢查 5、6 列驗證後只保留起始列或部分草稿的快取狀態。實際速度與回答品質待實測。
 
+- Hy4 Flash 純文字工具對話重用原始分詞（2026-12-29）。生成的標點和換行可能分成兩個 token，下一輪相同文字卻編成一個，快取會從那裡起失配。與 [上游 #7099](https://github.com/jundot/omlx/pull/7099) 處理相同問題。這裡用 `omlx/patches/hy_v4/replay.py` 依 SSD 區塊的 parent hash 和第 0 層 Engram token 歷史比對，不另存對話，重載後也能找到原本的區塊。只在已完成的 assistant 回覆中沿用原 token，文字、控制標記、其他角色的 token 都要相同。只在兩邊都有 token 邊界的地方接回新提示，保留最長可用前綴，等長優先原分詞。仍由既有前綴快取驗證並還原 KV。範圍限 OpenAI Chat Completions 的 Hy4 Flash 工具請求，略過多媒體、LoRA、SpecPrefill、部分回覆、停用快取及超出長度限制的情況。測試見 `tests/test_prefix_divergence_probe.py` 和 `tests/test_server.py`。上游合併後須重驗連續多輪、模型重載和控制標記，再決定是否取代。
+
 追 upstream 時，conflict 只要守住上面幾塊，其餘一律取 upstream 版本。不要留下手動改 site-packages 的最終狀態。
 
 ## 2026-12-28 upstream 合併記錄（0.8.10.dev1，78 個 commit）
@@ -111,6 +113,7 @@ mlx-vlm pin 升到 `36494b4`（0.8.1）。這個 commit 已在 `mlx_vlm.models.g
 
 合併 upstream 後衝突落在下列檔案時逐項確認：
 
+- Hy4 Flash 的 `omlx/server.py`、`omlx/engine/vlm.py`、`omlx/engine_core.py`、`omlx/request.py` 傳遞 `prompt_token_limit`。保留 `omlx/scheduler.py` 的 `add_request` 在計算提示邊界和 SSD 預讀之前套用 `Hy4ReplayIndex`、`omlx/cache/paged_ssd_cache.py` 的 `replay_blocks`、`buffered_tensor` 和 `omlx/patches/hy_v4/replay.py`。若第 0 層 CacheList 或 SSD 張量命名有變，核對 `layer_0_sub_2_state_0` 仍為 token 歷史。
 - `omlx/utils/model_loading.py` 的 `maybe_apply_pre_load_patches` 與 `tests/test_model_loading.py` 的 `test_hy4_flash_draft_depth` 要保留 Hy4.1 Flash 的預設自適應上限 5 和手動設定優先順序。對照 `omlx/patches/hy_v4/verify_dispatch.py` 的 `eligible`，確認仍能走 6 列短驗證。
 - upstream #4866（2165e757）新增寬 MTP verify 視窗的 packed-state fused kernel。本地兩列分組、stride 讀取與 NAX 路徑保留；確認 `tests/test_turboquant.py::test_fused_multirow_kernel_keeps_wide_3bit_windows_on_packed_state` 覆蓋 3-bit、寬視窗與容量大於 offset 的情境。
 

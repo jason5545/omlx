@@ -349,6 +349,7 @@ class Request:
     # Request-scoped tool schemas used by protocol output parsers.
     tools: list[dict[str, Any]] | None = None
     bypass_prefix_cache: bool = False
+    prompt_token_limit: int | None = None
 
     def __post_init__(self) -> None:
         if self.bypass_prefix_cache:

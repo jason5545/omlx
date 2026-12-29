@@ -4965,6 +4965,25 @@ class PagedSSDCacheManager(CacheManager):
             if meta.tail_terminal and meta.token_count > 0
         ]
 
+    def replay_blocks(self) -> dict[bytes, PagedSSDBlockMetadata]:
+        """Snapshot this model's block chains, including unflushed hot blocks."""
+        blocks = {m.block_hash: m for m in self._index.get_all_metadata()}
+        with self._hot_cache_lock:
+            for key, entry in self._hot_cache.items():
+                if entry.get("block_metadata") is not None:
+                    blocks[key] = entry["block_metadata"]
+        return blocks
+
+    def buffered_tensor(
+        self, key: bytes, name: str
+    ) -> tuple[bytes, str, list[int]] | None:
+        """Read one CPU tensor while its block is waiting for persistence."""
+        with self._hot_cache_lock:
+            entry = self._hot_cache.get(key)
+        if entry is None:
+            entry = self._pending_write_buffer_get(key)
+        return entry.get("tensors_raw", {}).get(name) if entry else None
+
     def preload_matched_blocks(self, block_hashes: list[bytes]) -> int:
         """
         Parallel-load matched blocks from SSD into hot cache.

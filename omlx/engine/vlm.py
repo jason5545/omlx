@@ -5720,6 +5720,7 @@ class VLMBatchedEngine(BaseEngine):
             "generation_prompt_text",
             "generation_prompt_persists",
             "system_prefix_ids",
+            "prompt_token_limit",
         ):
             if kwargs.get(key) is not None:
                 specprefill_kwargs[key] = kwargs.pop(key)

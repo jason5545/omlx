@@ -2584,6 +2584,26 @@ def test_vlm_chat_routes_tokenize_prompt_once_off_the_event_loop(
     )
 
 
+def test_hy4_tool_chat_passes_policy_limit_for_history_replay(
+    served_vlm_engine, monkeypatch
+):
+    served = served_vlm_engine
+    served.engine._vlm_model.config.model_type = "hy_v4_flash"
+    policy = {"max_context_window": 4096}
+    monkeypatch.setattr(srv, "_build_request_policy", lambda *args, **kwargs: policy)
+    srv._server_state.engine_pool.get_entry.return_value.model_context_length = 32768
+    body = {
+        "model": "test-model",
+        "messages": [{"role": "user", "content": "Hello"}],
+        "tools": [{"type": "function", "function": {"name": "write"}}],
+        "stream": True,
+    }
+    with TestClient(srv.app) as client:
+        response = client.post("/v1/chat/completions", json=body)
+    assert response.status_code == 200, response.text
+    assert served.generated[0]["prompt_token_limit"] == 4096
+
+
 def test_vlm_count_tokens_route_encodes_off_the_event_loop(served_vlm_engine):
     served = served_vlm_engine
 

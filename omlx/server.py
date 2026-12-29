@@ -5937,6 +5937,18 @@ async def create_chat_completion(
         if getattr(request, "specprefill_threshold", None) is not None:
             chat_kwargs["specprefill_threshold"] = request.specprefill_threshold
 
+        if (
+            type(engine) is VLMBatchedEngine
+            and engine.model_type == "hy_v4_flash"
+            and tools_for_template
+            and not is_partial
+            and not chat_kwargs.get("specprefill")
+            and not chat_kwargs.get("adapter")
+        ):
+            chat_kwargs["prompt_token_limit"] = get_max_context_window(
+                request.model, request_policy=request_policy
+            )
+
         if request.stop:
             chat_kwargs["stop"] = request.stop
             # Reasoning comes back separately, so stop strings skip it (#3943).

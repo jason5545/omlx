@@ -82,6 +82,7 @@ from .exceptions import (
 from .lora_adapters import AdapterError, set_adapter
 from .memory_monitor import _ane_prefill_transient_bytes, _prefill_scratch_requirements
 from .model_settings import is_qwen4_exp_model_type
+from .patches.hy_v4.replay import Hy4ReplayIndex
 from .patches.inkling2 import INKLING2_MODEL_TYPES
 from .patches.inkling2.kernels import (
     prefill_mask_elements as inkling2_prefill_mask_elements,
@@ -3193,6 +3194,7 @@ class Scheduler:
         self._cache_probe_seqs: deque[tuple[str, array | list[int], _CacheKeys]] = (
             deque(maxlen=4)
         )
+        self._hy4_replay: Hy4ReplayIndex | None = None
 
         # Hybrid models whose recurrent state is REBOUND per decode step
         # (ArraysCache/SizedArraysCache: MiniMax, Qwen3.5-Next, GLM-5.3, ...)
@@ -12766,6 +12768,39 @@ class Scheduler:
             raise InvalidRequestError(
                 "prompt must contain at least one token", field="prompt"
             )
+        if (
+            request.prompt_token_limit
+            and self.model.model_type == "hy_v4_flash"
+            and self._prefix_cache_for(request) is not None
+            and self.paged_ssd_cache_manager is not None
+            and request.vlm_inputs_embeds is None
+            and not request.vlm_extra_kwargs
+            and request.vlm_extra_keys_for_cache is None
+            and not request.vlm_extra_key_ranges_for_cache
+            and not getattr(request, "_specprefill_enabled", False)
+        ):
+            if self._hy4_replay is None:
+                self._hy4_replay = Hy4ReplayIndex.for_tokenizer(self.tokenizer)
+            if self._hy4_replay is not None:
+                request.prompt_token_ids = self._hy4_replay.restore(
+                    request.prompt_token_ids,
+                    min(
+                        request.prompt_token_limit,
+                        self.model.args.max_position_embeddings - request.max_tokens,
+                    ),
+                    self.paged_ssd_cache_manager,
+                    self.config.model_name,
+                    self.paged_cache_manager.cache_revision,
+                    self.config.paged_cache_block_size,
+                    [
+                        info.tokens
+                        for rid, info in self._inflight_store_info.items()
+                        if info.extra_keys is None
+                        and not info.extra_key_ranges
+                        and not self._inflight_store_futures[rid].done()
+                    ],
+                )
+                request.num_prompt_tokens = len(request.prompt_token_ids)
         self._resolve_generation_prompt_start(request)
         self._resolve_system_prefix_end(request)
         if self.moe_offload_stats is not None:
@@ -17923,6 +17958,7 @@ class Scheduler:
         self._pending_async_removes.clear()
         self._inflight_store_futures.clear()
         self._inflight_store_info.clear()
+        self._hy4_replay = None
         self._cache_freshness_waits.clear()
         self._ssd_prefetches.clear()
         self._prefix_cache_prepared.clear()
