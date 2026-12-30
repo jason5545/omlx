@@ -66,6 +66,14 @@
 
 追 upstream 時，conflict 只要守住上面幾塊，其餘一律取 upstream 版本。不要留下手動改 site-packages 的最終狀態。
 
+## 2026-12-30 upstream 合併記錄（0.8.10.dev1，79 個 commit）
+
+- 合併至 `c3cee66a`。上游在 `setup.py` 加入 `tensor_bytes.cpp`，要重建 Homebrew 環境。
+- 單模型模式接上 #1970 的請求等候機制。保留每類一個常駐模型的限制，OCR 可以跟一般模型並存。上游釋放固定模型快取的測試用 OCR 驗證共存。模型回退後才套用子金鑰的上下文上限。
+- 思考預算處理器首次呼叫按預算與提醒門檻判斷是否可延後，後續沿用本地迴圈偵測。回答階段若仍有迴圈偵測器，就繼續讀取新詞元。
+- Qwen4-Exp 保留 loop sidecar、YaRN 和載入時的背景預讀，接上 MTP 的 KV 位元設定與提前驗證。TurboQuant 單列批次解碼採用 #6883 的分段計算，多列驗證保留兩列分組、遮罩與 NAX。
+- DeepSeek V4 的 slot 與容量分析共用上游的 `SCORE_DECAY_EVERY`，保留本地 0.97 衰減。預填充估算區分短提示和限流，保留記憶體池殘留時的上限修正。
+
 ## 2026-12-28 upstream 合併記錄（0.8.10.dev1，78 個 commit）
 
 - 合併至 `2aa6f365`，含 Hy4.1 Flash 的 DFly2.1（#7000）與騰訊原版 INT4 載入（#7168）。Formula 只更新 Metal 編譯器錯誤訊息中的安裝指令，保留 fork 的 HEAD、JANG 與安裝後修補。

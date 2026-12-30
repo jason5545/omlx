@@ -291,7 +291,7 @@ def test_slot_cache_decays_by_its_own_factor(tmp_path, reference, monkeypatch):
 
     import omlx.patches.moe_expert_offload as meo
 
-    assert meo.ExpertCache.score_decay == meo._SCORE_DECAY == 0.7
+    assert meo.ExpertCache.score_decay == meo.SCORE_DECAY == 0.7
     assert dsv4._SlotCache.score_decay == dsv4._SLOT_SCORE_DECAY == 0.97
     decay = np.float32(dsv4._SLOT_SCORE_DECAY)
     steps = _decode_steps(n=11)
@@ -310,7 +310,7 @@ def test_slot_cache_decays_by_its_own_factor(tmp_path, reference, monkeypatch):
         calls.append(sorted(set(prefill[1].reshape(-1).tolist())))  # once per expert
         for n, ids in enumerate(calls, start=1):
             np.add.at(expected, np.asarray(ids, dtype=np.int64), np.float32(1.0))
-            if n % meo._SCORE_DECAY_EVERY == 0:
+            if n % meo.SCORE_DECAY_EVERY == 0:
                 expected *= decay
         assert wrapped.cache.score.tolist() == expected.tolist()
         assert wrapped.cache.misses > 24
@@ -978,7 +978,7 @@ def test_capacity_profile_replay_matches_the_live_cache(
         assert {r["kind"] for r in rest} == {route_trace.ROUTES, route_trace.EXPERT_MAJOR}
         c = wrapped.cache
         replica = cp._Cache(
-            E, len(state["slots"]), dsv4._SLOT_SCORE_DECAY, meo._SCORE_DECAY_EVERY, state
+            E, len(state["slots"]), dsv4._SLOT_SCORE_DECAY, meo.SCORE_DECAY_EVERY, state
         )
         assert sum(replica.call(r) for r in rest) == c.misses > 16
         assert replica.slot_of == c.slot_of
@@ -992,6 +992,29 @@ def test_capacity_profile_replay_matches_the_live_cache(
         assert row[-1] <= row[0]  # more slots, no more misses
     finally:
         _settle_offload()
+
+
+def test_bf16_checkpoint_scales_load_as_float16(tmp_path, reference):
+    for proj in ("gate_proj", "up_proj", "down_proj"):
+        for field in ("scales", "biases"):
+            reference[proj][field] = reference[proj][field].astype(mx.float16)
+    wrapped = _wrapped(tmp_path, reference, 0.25)
+    materialize_offload_state(_Model([wrapped]))
+    x, i = _x(1, 1, D), _routes((1, 1, K))
+    assert bool(mx.array_equal(reference(x, i), wrapped(x, i)))
+
+
+def test_short_read_raises_and_recovers(tmp_path, reference):
+    wrapped = _wrapped(tmp_path, reference, 0.25)
+    materialize_offload_state(_Model([wrapped]))
+    shard = tmp_path / "model.safetensors"
+    data = shard.read_bytes()
+    x, i = _x(1, 1, D), _routes((1, 1, K))
+    shard.write_bytes(b"")
+    with pytest.raises(OSError):
+        wrapped(x, i)
+    shard.write_bytes(data)
+    assert bool(mx.array_equal(reference(x, i), wrapped(x, i)))
 
 
 def test_uncovered_checkpoint_is_skipped(tmp_path):

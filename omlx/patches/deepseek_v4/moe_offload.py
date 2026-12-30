@@ -51,7 +51,7 @@ from ...custom_kernels.quant_matmul import fast as quant_fast
 from ...scheduler import _sync_and_clear_cache
 from ..moe_expert_offload import (
     _DTYPES,
-    _SCORE_DECAY_EVERY,
+    SCORE_DECAY_EVERY,
     _SORT_MIN_ROUTES,
     CheckpointExpertStore,
     ExpertCache,
@@ -127,7 +127,7 @@ def _env_decay(name: str, default: float) -> float:
 
 
 # Eviction decay of these slot caches (the common cache keeps _SCORE_DECAY,
-# 0.7): routing counts x_SLOT_SCORE_DECAY every _SCORE_DECAY_EVERY calls.
+# 0.7): routing counts x_SLOT_SCORE_DECAY every SCORE_DECAY_EVERY calls.
 # Replaying a 15-minute agent-loop route trace of GLM-5.3 oQ3.5e at 54%
 # residency (M5 Max) through an exact copy of this cache: 0.97 reads 9.3%
 # fewer experts in decode than 0.7 (0.95-0.98 within 0.5% of it; LRU 4% and
@@ -292,7 +292,7 @@ class _SlotCache(ExpertCache):
             raise ValueError("Expert cache capacity is smaller than the call's routes")
         np.add.at(self.score, np.asarray(ids, dtype=np.int64), 1.0)
         self._calls += 1
-        if self._calls % _SCORE_DECAY_EVERY == 0:
+        if self._calls % SCORE_DECAY_EVERY == 0:
             self.score *= self.score_decay
         misses = [e for e in needed if e not in self.slot_of]
         self.hits += len(needed) - len(misses)
@@ -418,7 +418,7 @@ class _SlotCache(ExpertCache):
         installed or evicted."""
         np.add.at(self.score, np.asarray(ids, dtype=np.int64), 1.0)
         self._calls += 1
-        if self._calls % _SCORE_DECAY_EVERY == 0:
+        if self._calls % SCORE_DECAY_EVERY == 0:
             self.score *= self.score_decay
         self.hits += hits
         self.misses += streamed

@@ -273,7 +273,7 @@ def main(argv=None) -> int:
     lo, hi, st = (int(x) for x in a.grid.split(":"))
     grid = list(range(lo, hi + 1, st))
     profile = build_profile(
-        a.traces, grid, moe_offload._SLOT_SCORE_DECAY, moe_offload._SCORE_DECAY_EVERY
+        a.traces, grid, moe_offload._SLOT_SCORE_DECAY, moe_offload.SCORE_DECAY_EVERY
     )
     out = Path(a.out).expanduser()
     out.parent.mkdir(parents=True, exist_ok=True)
