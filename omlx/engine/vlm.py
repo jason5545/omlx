@@ -79,6 +79,7 @@ from ..patches.ernie5_5.processing import TokenizedPrompt
 from ..patches.mlx_vlm_qwen4_exp_compat.chat import install_segment_chat
 from ..patches.gemma3_prefill_linear import apply_gemma3_prefill_linear_patch
 from ..patches.gemma4_audio import apply_gemma4_audio_patch
+from ..patches.hy_v4.layers import tag_trellis_a8
 from ..patches.inkling2 import INKLING2_MODEL_TYPES
 from ..patches.inkling2 import vlm as inkling2_vlm
 from ..patches.inkling2.loopcd import apply_loopcd
@@ -3425,7 +3426,12 @@ class VLMBatchedEngine(BaseEngine):
         elif a8_on and not reads_a8(self._model_name, self.model_type):
             logger.warning("A8 prefill does not read this oQh build; it stays off")
             a8_on = False
-        if a8_on and self.model_type in MINIMAX_M3_MODEL_TYPES:
+        if a8_on and self.model_type == "hy_v4_flash":
+            tagged = tag_trellis_a8(
+                self._vlm_model, int(self._model_settings.a8_prefill_min_tokens)
+            )
+            logger.info("Hy4 Flash A8 prefill on %d Trellis MoE layers", tagged)
+        elif a8_on and self.model_type in MINIMAX_M3_MODEL_TYPES:
             tagged = minimax_a8.tag(
                 self._vlm_model,
                 int(getattr(self._model_settings, "a8_prefill_min_tokens", 128)),

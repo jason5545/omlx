@@ -297,6 +297,7 @@ def a8_prefill_on(settings: Any) -> bool:
 
 
 _A8_EXACT_MODEL_TYPES = (
+    "hy_v4_flash",
     "qwen4_exp",
     "qwen4_moe",
     "deepseek_v41",
@@ -311,8 +312,8 @@ def oq_a8_model_supported(config_type: str | None) -> bool:
     """True for the model families the A8 prefill paths can route.
 
     Qwen3.5/3.6/3.8 match by prefix. Qwen3.8-Flash-Next (``qwen4_exp``),
-    ``qwen4_moe``, DeepSeek V4.1, MiniMax M3/M3.1, dense Muse Glimmer and
-    Mistral Large 5 (``mistral_large5``) match exactly: only those validated
+    ``qwen4_moe``, DeepSeek V4.1, MiniMax M3/M3.1, dense Muse Glimmer,
+    Hy4 Flash and Mistral Large 5 match exactly. Only those validated
     checkpoint families have routed-expert A8 or model-local dense wrappers,
     so a ``qwen4`` prefix would admit unvalidated models.
     """

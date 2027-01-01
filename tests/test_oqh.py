@@ -19,6 +19,7 @@ from mlx_lm.utils import load_model  # noqa: E402
 from mlx_vlm.utils import load_model as load_vlm_model  # noqa: E402
 
 from omlx import oq  # noqa: E402
+from omlx.cache.paged_ssd_cache import numerics_revision_for_model
 from omlx.custom_kernels.nax import is_nax_available  # noqa: E402
 from omlx.custom_kernels.oqh import fast  # noqa: E402
 from omlx.custom_kernels.trellis import (  # noqa: E402
@@ -47,6 +48,8 @@ from omlx.patches.deepseek_v41.oq import quantize as quantize_v41  # noqa: E402
 from omlx.patches.deepseek_v41.sharding import ShardWriter  # noqa: E402
 from omlx.patches.flint_decode import apply_flint_decode_patch  # noqa: E402
 from omlx.patches.hy_v4 import verify_dispatch  # noqa: E402
+from omlx.patches.hy_v4.config import TextConfig as Hy4TextConfig
+from omlx.patches.hy_v4.layers import MoE as Hy4MoE, tag_trellis_a8
 from omlx.patches.mistral_large5.model import Model as MistralLarge5Model  # noqa: E402
 from omlx.patches.mistral_large5.moe import SwitchClampedReLU2MLP  # noqa: E402
 from omlx.patches.mlx_lm_mtp import cache_rollback  # noqa: E402
@@ -1620,6 +1623,48 @@ def test_glm5_next_trellis_moe_folds_the_shared_expert(glm5_fused_decode):
             x[:, i : i + 1], indices[:, i : i + 1], scores[:, i : i + 1]
         )
         assert mx.array_equal(rows[:, i : i + 1], one).item()
+
+
+@pytest.mark.skipif(not is_nax_available(), reason="needs tensor units")
+def test_hy4_flash_trellis_a8_uses_prompt_length_and_separates_kv():
+    mx.random.seed(37)
+    rng = np.random.default_rng(37)
+    cfg = Hy4TextConfig(
+        model_type="hy_v4_flash",
+        hidden_size=512,
+        routed_expert_hidden_size=256,
+        moe_intermediate_size=256,
+        n_routed_experts=8,
+        num_experts_per_tok=2,
+        n_shared_experts=1,
+    )
+    mlp = Hy4MoE(cfg)
+    mlp.set_dtype(mx.bfloat16)
+    gu, _ = _trellis_experts(rng, "t4", 512, 256, _sign_bits(rng, 256))
+    down, _ = _trellis_experts(rng, "t4", 256, 256)
+    weights = {
+        f"e.{proj}.{name}": mx.array(v)
+        for proj, tensors in (("gate_up_proj", gu), ("down_proj", down))
+        for name, v in tensors.items()
+    }
+    mlp.switch_mlp = TrellisExperts(mlp.switch_mlp, "e", weights)
+    model = SimpleNamespace(layers=[SimpleNamespace(mlp=mlp)])
+    prompt = mx.random.normal((1, 256, 512)).astype(mx.bfloat16)
+    short = prompt.reshape(2, 128, 512)
+    baseline, split = mlp(prompt), mlp(short)
+    mx.eval(baseline, split)
+    revision = numerics_revision_for_model(mlp)
+    assert tag_trellis_a8(model, 256) == 1
+    assert numerics_revision_for_model(mlp) != revision
+    assert mx.array_equal(mlp(short), split).item()
+    a8 = mlp(prompt)
+    assert not mx.array_equal(a8, baseline).item()
+    assert _rel(a8, baseline) < 0.02
+    verify_dispatch.set_armed(True)
+    try:
+        assert mx.array_equal(mlp(prompt), baseline).item()
+    finally:
+        verify_dispatch.set_armed(False)
 
 
 def test_trellis_moe_adds_a_float16_residual_without_bf16_rounding():

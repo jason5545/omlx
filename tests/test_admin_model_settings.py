@@ -765,7 +765,12 @@ def test_oq_a8_model_supported(config_type, expected):
 
 @pytest.mark.parametrize(
     "config_type,kernels,expected",
-    [("qwen3_5", True, True), ("qwen3_5", False, False), ("llama", True, False)],
+    [
+        ("qwen3_5", True, True),
+        ("qwen3_5", False, False),
+        ("llama", True, False),
+        ("hy_v4_flash", True, False),
+    ],
 )
 def test_model_options_report_oq_a8_support(config_type, kernels, expected):
     with patch.object(admin_routes, "_oq_a8_kernels_available", return_value=kernels):
@@ -803,7 +808,13 @@ async def test_oqh_checkpoint_refuses_a8_and_ane_prefill(tmp_path, field):
 @pytest.mark.asyncio
 @pytest.mark.parametrize(
     "model_type,expected",
-    [("qwen3_5", True), ("deepseek_v41", True), ("qwen3_5_moe", False)],
+    [
+        ("qwen3_5", True),
+        ("deepseek_v41", True),
+        ("qwen3_5_moe", False),
+        ("hy_v4_flash", True),
+        ("hy_v4_vl", False),
+    ],
 )
 async def test_only_trellis_checkpoints_with_a8_kernels_accept_a8_prefill(
     tmp_path, model_type, expected

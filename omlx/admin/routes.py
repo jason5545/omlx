@@ -1122,9 +1122,15 @@ def _parse_hot_cache_max_size(value: str) -> int:
 _PAROQUANT_REASON = "Not supported on paroquant models yet (compatibility not verified)"
 
 
+_A8_FAMILY_REASON = (
+    "A8 prefill is available only for Qwen3.5/3.6/3.8, Qwen3.8-Flash-Next, "
+    "DeepSeek V4.1, Hy4 Flash (oQh v2), MiniMax M3, Muse Glimmer and Mistral Large 5 models."
+)
+
+
 _OQH_PREFILL_REASON = (
-    "ANE prefill does not read oQh weights, and A8 prefill reads only dense "
-    "oQh version 2 builds."
+    "ANE prefill does not read oQh weights. A8 prefill requires a supported "
+    "checkpoint, including oQh version 2 for Hy4 Flash."
 )
 
 
@@ -4199,11 +4205,7 @@ def _validate_model_settings(entry, settings):
         if not _oq_a8_model_supported(getattr(entry, "config_model_type", "")):
             raise HTTPException(
                 status_code=400,
-                detail=(
-                    "A8 prefill is available only for Qwen3.5/3.6/3.8, "
-                    "Qwen3.8-Flash-Next, DeepSeek V4.1, MiniMax M3, "
-                    "Muse Glimmer and Mistral Large 5 models."
-                ),
+                detail=_A8_FAMILY_REASON,
             )
         if settings.get("qwen35_ane_prefill_enabled"):
             raise HTTPException(
@@ -4572,11 +4574,7 @@ def _feature_problem(
         return _ane_prefill_budget_error(snapshot, entry.config_model_type)
     if name == "a8_prefill":
         if not _oq_a8_model_supported(entry.config_model_type):
-            return (
-                "A8 prefill is available only for Qwen3.5/3.6/3.8, "
-                "Qwen3.8-Flash-Next, DeepSeek V4.1, MiniMax M3, "
-                "Muse Glimmer and Mistral Large 5 models."
-            )
+            return _A8_FAMILY_REASON
         if not _oq_a8_kernels_available() and not snapshot.get(
             "prefill_helper_node_id"
         ):

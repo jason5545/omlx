@@ -19,10 +19,12 @@ from mlx_vlm.models.base import create_attention_mask
 
 from ...custom_kernels.attention import fast as attn_fast
 from ...custom_kernels.nax import is_nax_available
+from ...custom_kernels.quant_matmul import fast as quant_fast
 from ...oqh.modules import exact_rows as oqh_exact_rows
 from ...oqh.trellis import TrellisExperts
 from ..deepseek_v4.switch_layers import SwitchGLU, _sort_threshold
 from ..glm_moe_dsa.sparse_mla_nax import sparse_mla_attention_nax
+from ..m5_gather_qmm_a8 import _MIN_TOKENS_FLOOR
 from . import exact, indexing, swa_nax, verify_dispatch
 from . import kernels as hc_kernels
 from .config import TextConfig
@@ -306,6 +308,19 @@ class Router(nn.Module):
         return inds, weights * self._scale
 
 
+def tag_trellis_a8(model, min_tokens: int) -> int:
+    """Enable INT8 prefill on this Hy4 Flash backbone's Trellis experts."""
+    if not quant_fast.oq_a8_available():
+        return 0
+    tagged = 0
+    for layer in model.layers:
+        mlp = layer.mlp
+        if isinstance(mlp, MoE) and isinstance(mlp.switch_mlp, TrellisExperts):
+            mlp._omlx_hy4_a8_min_tokens = max(min_tokens, _MIN_TOKENS_FLOOR)
+            tagged += 1
+    return tagged
+
+
 class MoE(nn.Module):
     """Routed experts plus one shared expert.
 
@@ -318,6 +333,7 @@ class MoE(nn.Module):
         super().__init__()
         d = args.hidden_size
         width = args.routed_expert_hidden_size if args.is_flash else None
+        self._omlx_hy4_a8_min_tokens = None
         self.gate = Router(args)
         if width:
             self.routed_expert_down_proj = nn.Linear(d, width, bias=False)
@@ -344,6 +360,14 @@ class MoE(nn.Module):
             routed = exact.linear(self.routed_expert_down_proj, x)
         if exact.block(x):
             y = self._exact_experts(routed, inds, weights)
+        elif (
+            self._omlx_hy4_a8_min_tokens is not None
+            and shape[-2] >= self._omlx_hy4_a8_min_tokens
+            and not verify_dispatch.armed()
+            and not exact.armed()
+        ):
+            block = self.switch_mlp.kernels(inds.shape[-1])
+            y = block(routed, inds, weights, a8=True)
         else:
             y = None
             if verify_dispatch.eligible(routed.shape[0]):

@@ -493,6 +493,11 @@ def numerics_revision_for_model(model: Any, model_path: str = "") -> str | None:
         for module in modules
     ):
         revisions.add("bos-sink-guard-1")
+    revisions.update(
+        f"hy4-trellis-a8-{minimum}"
+        for module in modules
+        if (minimum := getattr(module, "_omlx_hy4_a8_min_tokens", None)) is not None
+    )
     # A8 prefill computes KV from INT8 activations. apply_qwen35_oq_a8_patch
     # tags the modules of a model; DeepSeek V4.1 keeps the flag in its config.
     # MiniMax M3 tags its projections and expert banks (minimax_m3_compat.a8).

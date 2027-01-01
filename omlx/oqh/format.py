@@ -77,7 +77,9 @@ TRELLIS_TYPES = frozenset(
         "muse_glimmer",
     }
 )
-A8_TYPES = frozenset({"deepseek_v41", "muse_glimmer", "qwen3_5", "qwen3_5_text"})
+A8_TYPES = frozenset(
+    {"deepseek_v41", "hy_v4_flash", "muse_glimmer", "qwen3_5", "qwen3_5_text"}
+)
 
 
 def block_for(in_dim: int, row_parallel: bool = False) -> int:
@@ -138,7 +140,9 @@ def reads_a8(model_path, model_type) -> bool:
     """Whether A8 prefill has kernels for a checkpoint's weights: affine ones and
     the trellis layers of the ``A8_TYPES`` families."""
     version = checkpoint_version(model_path)
-    return version is None or (version == TRELLIS_VERSION and model_type in A8_TYPES)
+    if version is None:
+        return model_type != "hy_v4_flash"
+    return version == TRELLIS_VERSION and model_type in A8_TYPES
 
 
 def is_oqh_checkpoint(model_path) -> bool:

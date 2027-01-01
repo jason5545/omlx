@@ -529,12 +529,12 @@ final class ModelSettingsScreenVMTests: XCTestCase {
         let vm = ModelSettingsScreenVM()
         for type in ["qwen3_5", "qwen3_5_moe", "qwen3_6", "qwen3_8", "qwen4_exp", "Qwen4-Exp", "qwen4_moe",
                      "deepseek_v41", "minimax_m3", "minimax_m3_vl", "muse_glimmer", "Muse-Glimmer",
-                     "mistral_large5", "Mistral-Large5"] {
+                     "mistral_large5", "Mistral-Large5", "hy_v4_flash"] {
             vm.model = makeModel(id: "m", configModelType: type)
             XCTAssertTrue(vm.isA8PrefillModel, type)
         }
         for type in ["qwen4", "qwen4_exp_x", "qwen3", "llama", "k2_horizon", "deepseek_v4", "minimax_m2",
-                     "muse_spark", "mistral"] {
+                     "muse_spark", "mistral", "hy_v4_vl"] {
             vm.model = makeModel(id: "m", configModelType: type)
             XCTAssertFalse(vm.isA8PrefillModel, type)
         }

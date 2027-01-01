@@ -10,8 +10,9 @@
 
 ## 保留的本地改動
 
-自 0.6.3rc1 merge 起，這個 fork 盡量貼齊 upstream，只保留四十七個本地功能；其他一律 follow upstream（舊的 VLM/MTP、MTPLX、thinking-budget patch stack 已整批丟棄，存在 `backup/pre-upstream-merge` 分支僅供查閱，不要回移植）：
+自 0.6.3rc1 merge 起，這個 fork 盡量貼齊 upstream，只保留四十八個本地功能；其他一律 follow upstream（舊的 VLM/MTP、MTPLX、thinking-budget patch stack 已整批丟棄，存在 `backup/pre-upstream-merge` 分支僅供查閱，不要回移植）：
 
+- Hy4 Flash 的 oQh v2 路由專家支援 A8 預填充（2027-01-01）。沿用每個模型的 A8 開關和最少詞元數，只有明確開啟、支援 INT8 核心且單一序列長度達門檻時，才將 Trellis 的 Gate/Up 和 Down 啟動值量化為 INT8。門檻至少 128 詞元。共用專家、路由器、解碼與 MTP 驗證維持原精度。切換精度或門檻後，不能沿用不同計算方式產生的 KV 快取。測試見 `tests/test_oqh.py`、`tests/test_admin_model_settings.py` 及兩個介面的 A8 測試。
 - Hy4.1 Flash 的 Engram SSD 預讀（2027-01-01）。預填充時，GPU 計算前面的層，背景執行緒同時讀下一張表。最後一張表讀完後先讀下一個區塊的第一張表。沿用 DeepSeek V4.1 的 `EngramPrefetch`，每次只保留一筆有大小上限的預讀。實際索引必須一致才能使用，重複的詞元組保留原順序。短區塊、MTP 驗證、解碼和常駐表沿用原路徑。測試見 `tests/test_hy_v4.py`。
 - Hy4.1 Flash 滑動視窗預填充（2027-01-01）。先納入 [#7368](https://github.com/jundot/omlx/pull/7368)（`f8cbb065`）。M5 用 NAX 分開計算位置與內容，避免展開共用的鍵。保留不符合條件時的原始路徑。測試見 `tests/test_hy4_verify_sliding.py`。
 - Hy4.1 Flash 的 16 頭索引器（2027-01-01）。先納入 [#7361](https://github.com/jundot/omlx/pull/7361)（`e888254f`）。單列解碼和短區塊驗證可走原生 Metal，保留 32 頭與短序列原路徑。測試見 `tests/test_hy_v4.py` 的 `test_flash_decode_16h_matches_mlx`。
@@ -130,6 +131,7 @@ mlx-vlm pin 升到 `36494b4`（0.8.1）。這個 commit 已在 `mlx_vlm.models.g
 
 合併 upstream 後衝突落在下列檔案時逐項確認：
 
+- Hy4 Flash A8 由 `omlx/engine/vlm.py` 在載入時呼叫 `omlx/patches/hy_v4/layers.py` 的 `tag_trellis_a8`，只標記目標模型的 Trellis MoE。核對 `omlx/cache/paged_ssd_cache.py` 的精度識別、`omlx/model_settings.py`、`omlx/oqh/format.py`、`omlx/admin/routes.py` 的支援判斷，以及 Web 的 `dashboard.js` 和 Mac 的 `ModelSettingsScreenVM.swift`。不可讓 Hy4 原版 INT4 或非 Flash 模型誤用。
 - Hy4 的 `omlx/patches/hy_v4/engram_ssd.py`、`language.py`、`flash.py`。保留 `LanguageModel.prefetch_engram` 從目前區塊尾端取得下一段的 n-gram 歷史，不能先推進快取。核對 `omlx/patches/deepseek_v41/storage.py` 的索引比對、二維索引不去重、預讀交接及卸載前關閉執行緒，並確認 `omlx/models/vlm.py` 仍轉送排程器的預讀通知。
 - Hy4 的 `omlx/patches/hy_v4/layers.py` 與 `swa_nax.py` 要保留左側填補、視窗邊界和不支援時的回退。核對 `flash.py`、`indexing.py` 與 `omlx/custom_kernels/sparse_index/csrc/dsa_indexer.cpp`、`dsa_indexer.metal` 的 16／32 頭分派。上游合併 #7368 或 #7361 時分別核對對應測試再移除本地條目。
 - Hy4 Flash 的 `omlx/server.py`、`omlx/engine/vlm.py`、`omlx/engine_core.py`、`omlx/request.py` 傳遞 `prompt_token_limit`。保留 `omlx/scheduler.py` 的 `add_request` 在計算提示邊界和 SSD 預讀之前套用 `Hy4ReplayIndex`、`omlx/cache/paged_ssd_cache.py` 的 `replay_blocks`、`buffered_tensor` 和 `omlx/patches/hy_v4/replay.py`。若第 0 層 CacheList 或 SSD 張量命名有變，核對 `layer_0_sub_2_state_0` 仍為 token 歷史。
