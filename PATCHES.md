@@ -10,8 +10,10 @@
 
 ## 保留的本地改動
 
-自 0.6.3rc1 merge 起，這個 fork 盡量貼齊 upstream，只保留四十四個本地功能；其他一律 follow upstream（舊的 VLM/MTP、MTPLX、thinking-budget patch stack 已整批丟棄，存在 `backup/pre-upstream-merge` 分支僅供查閱，不要回移植）：
+自 0.6.3rc1 merge 起，這個 fork 盡量貼齊 upstream，只保留四十六個本地功能；其他一律 follow upstream（舊的 VLM/MTP、MTPLX、thinking-budget patch stack 已整批丟棄，存在 `backup/pre-upstream-merge` 分支僅供查閱，不要回移植）：
 
+- Hy4.1 Flash 滑動視窗預填充（2027-01-01）。先納入 [#7368](https://github.com/jundot/omlx/pull/7368)（`f8cbb065`）。M5 用 NAX 分開計算位置與內容，避免展開共用的鍵。保留不符合條件時的原始路徑。測試見 `tests/test_hy4_verify_sliding.py`。
+- Hy4.1 Flash 的 16 頭索引器（2027-01-01）。先納入 [#7361](https://github.com/jundot/omlx/pull/7361)（`e888254f`）。單列解碼和短區塊驗證可走原生 Metal，保留 32 頭與短序列原路徑。測試見 `tests/test_hy_v4.py` 的 `test_flash_decode_16h_matches_mlx`。
 - API sub-key 可以套 request policy（`identify_api_key` → `DEFAULT_SUB_KEY_POLICIES`）。`voco` 預設是 `max_context_window<=16384` 且 `enable_thinking=false`。有接的端點：`/v1/completions`、`/v1/chat/completions`、`/v1/messages`、`/v1/responses`、`/v1/decisions`（decisions 的讀出一律關 thinking，所以只有 `max_context_window` 有作用；decision model 走自己的 encoder，不套）。追 upstream 時新的推論端點要記得接。相關檔案：`omlx/server.py`、`omlx/admin/auth.py`、`omlx/api/openai_models.py`、`omlx/settings.py`。測試：`tests/test_context_window.py` 的 `TestRequestPolicy`、`tests/integration/test_server_endpoints.py` 的 `test_decisions_sub_key_*`。
 - Mac app attach mode：`8000` 上已有健康 oMLX server 時 app 直接 attach，不顯示 port conflict；細節見下面 Mac app 章節。相關檔案：`apps/omlx-mac/Sources/Server/ServerProcess.swift` 等 6 個 Swift 檔。
 - `Formula/omlx.rb` 的 homepage/HEAD 指向 `https://github.com/jason5545/omlx.git`（xgrammar macOS arm64 post-install patch 已被 upstream 吸收，不需再維護本地版）。`post_install` 改成宣告式 `post_install_steps`（9796feef、37cb72d0，2026-09-22；upstream 仍是 Ruby `def post_install`），xgrammar rpath／RECORD 與 custom kernel rpath 兩段修補都在那段 shell 裡，合併時兩段都要留著；另外保留 JANG 安裝那一行。2026-11-15 拿掉 preshed `<3.0.14` 上限（preshed 3.0.15 已發布、3.0.14 已從 PyPI 撤下，乾淨 venv 實測 3.0.15＋spaCy 3.8.18 載入 `en_core_web_sm` 正常）與 `no_binary` 裡預防性的 `watchfiles`（目前的 venv 解析不到它；若又被帶進來，整套重裝前的 install_name_tool 模擬會抓到 HeaderPadError），`no_binary` 與 `tests/test_homebrew_formula.py` 回到 upstream 版本。
@@ -127,6 +129,7 @@ mlx-vlm pin 升到 `36494b4`（0.8.1）。這個 commit 已在 `mlx_vlm.models.g
 
 合併 upstream 後衝突落在下列檔案時逐項確認：
 
+- Hy4 的 `omlx/patches/hy_v4/layers.py` 與 `swa_nax.py` 要保留左側填補、視窗邊界和不支援時的回退。核對 `flash.py`、`indexing.py` 與 `omlx/custom_kernels/sparse_index/csrc/dsa_indexer.cpp`、`dsa_indexer.metal` 的 16／32 頭分派。上游合併 #7368 或 #7361 時分別核對對應測試再移除本地條目。
 - Hy4 Flash 的 `omlx/server.py`、`omlx/engine/vlm.py`、`omlx/engine_core.py`、`omlx/request.py` 傳遞 `prompt_token_limit`。保留 `omlx/scheduler.py` 的 `add_request` 在計算提示邊界和 SSD 預讀之前套用 `Hy4ReplayIndex`、`omlx/cache/paged_ssd_cache.py` 的 `replay_blocks`、`buffered_tensor` 和 `omlx/patches/hy_v4/replay.py`。若第 0 層 CacheList 或 SSD 張量命名有變，核對 `layer_0_sub_2_state_0` 仍為 token 歷史。
 - `omlx/utils/model_loading.py` 的 `maybe_apply_pre_load_patches` 與 `tests/test_model_loading.py` 的 `test_hy4_flash_draft_depth` 要保留 Hy4.1 Flash 的預設自適應上限 5 和手動設定優先順序。對照 `omlx/patches/hy_v4/verify_dispatch.py` 的 `eligible`，確認仍能走 6 列短驗證。
 - upstream #4866（2165e757）新增寬 MTP verify 視窗的 packed-state fused kernel。本地兩列分組、stride 讀取與 NAX 路徑保留；確認 `tests/test_turboquant.py::test_fused_multirow_kernel_keeps_wide_3bit_windows_on_packed_state` 覆蓋 3-bit、寬視窗與容量大於 offset 的情境。
