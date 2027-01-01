@@ -21,12 +21,12 @@ class AcceptanceDepthController:
 
     V4.1's quantized backbone can round differently at different row counts.
     Timing-based scheduling would therefore let system load change greedy text.
-    A rejection retains one lookahead beyond the accepted prefix; fully accepted
-    blocks grow by one until the configured depth is reached.
+    The host selects how many slots to look ahead of the accepted prefix.
     """
 
-    def __init__(self, depth):
+    def __init__(self, depth, *, lookahead=1):
         self.max_depth = max(1, int(depth))
+        self.lookahead = lookahead
         self.cur = self.max_depth
         self._warmup = False
         self.exit_streak = 0
@@ -34,7 +34,7 @@ class AcceptanceDepthController:
 
     def observe(self, used, accepted, cycle_ms, time_sample=True):
         accepted = max(0, min(int(accepted), int(used)))
-        self.cur = min(self.max_depth, accepted + 1)
+        self.cur = min(self.max_depth, accepted + self.lookahead)
 
     def should_exit(self):
         # Timing-based handoff would also change the subsequent numeric path.

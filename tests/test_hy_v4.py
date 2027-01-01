@@ -35,6 +35,7 @@ from omlx.engine.vlm import (  # noqa: E402
     _count_image_tokens_real,
 )
 from omlx.models.vlm import VLMModelAdapter  # noqa: E402
+from omlx.patches.deepseek_v41 import storage
 from omlx.patches.hy_v4 import (  # noqa: E402
     apply_patch,
     exact,
@@ -257,6 +258,40 @@ def test_engram_prefetch_rejects_another_requests_rows(engram_models):
     np.testing.assert_array_equal(_run(model, other, [20]), _run(resident, other, [20]))
 
 
+def test_engram_decode_starts_all_tables_before_first_lookup(engram_models, monkeypatch):
+    resident, model = engram_models
+    tokens = _ids(11, n=15)
+    chunks = [1, 6, 8]
+    expected = _run(resident, tokens, chunks)
+    events = []
+    readers = model._omlx_engram_ssd.readers
+    original = Engram.lookup
+
+    def lookup(self, rows):
+        events.append(("lookup", self.layer_id))
+        return original(self, rows)
+
+    monkeypatch.setattr(Engram, "lookup", lookup)
+    for layer, reader in readers.items():
+        def start(rows, layer=layer, submit=reader.start):
+            events.append(("start", layer))
+            return submit(rows)
+
+        monkeypatch.setattr(reader, "start", start)
+
+    set_dspark_verify_armed(True)
+    try:
+        actual = _run(model, tokens, chunks)
+        np.testing.assert_array_equal(actual, expected)
+        assert events == [
+            ("start", 2), ("start", 5), ("lookup", 2), ("lookup", 5)
+        ] * len(chunks)
+        monkeypatch.setattr(storage, "_READ_ROWS", None)
+        np.testing.assert_array_equal(_run(model, tokens, chunks), expected)
+    finally:
+        set_dspark_verify_armed(False)
+
+
 def _run(model, ids, chunks):
     cache = model.make_cache()
     outs, start = [], 0
@@ -411,6 +446,24 @@ def _with_dfly21(config):
         dfly_logit_correction_num_slots=7,
         dfly_logit_correction_rank=128,
     )
+
+
+@pytest.mark.parametrize(
+    "config, expected",
+    [
+        (_with_dfly21(_flash_config()), [2, 3, 5, 5]),
+        (_with_dfly(_flash_config()), [1, 2, 3, 3]),
+    ],
+)
+def test_flash_adaptive_depth_after_rejections(config, expected):
+    lm = _model(config).language_model
+    lm.configure_mtp(True, 5)
+    controller = lm.make_mtp_depth_controller(lm._omlx_mtp_depth)
+    depths = []
+    for accepted in (0, 1, 3, 5):
+        controller.observe(controller.cur, accepted, 0)
+        depths.append(controller.cur)
+    assert depths == expected
 
 
 def _draft_block(lm, hidden, row, anchor, cache):

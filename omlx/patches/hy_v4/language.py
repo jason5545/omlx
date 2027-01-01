@@ -22,7 +22,7 @@ from ..mlx_lm_mtp.cache_rollback import _is_decode_consistent_armed, _is_undo_ar
 from . import exact, verify_dispatch
 from . import kernels as hc_kernels
 from .config import TextConfig
-from .flash import Engram
+from .flash import DecodeLookups, Engram
 from .layers import (
     MLP,
     _VERIFY_ROWS,
@@ -208,6 +208,15 @@ class TextModel(nn.Module):
         streams = mx.contiguous(
             mx.broadcast_to(h[:, :, None, :], (b, length, self.args.hc_mult, d))
         )
+        ssd = self._engram_ssd
+        if (
+            ssd is not None
+            and engram_inputs is not None
+            and b == 1
+            and (length == 1 or verify_dispatch.eligible(length))
+        ):
+            lookups = DecodeLookups(self.layers, ssd.readers, engram_inputs[0])
+            engram_inputs = (*engram_inputs, lookups)
         if (
             b == 1
             and h.dtype == mx.bfloat16
@@ -228,7 +237,6 @@ class TextModel(nn.Module):
                 return self.norm(self.hc_head(streams))
         prev_topk = None
         kinds = self.args.attention_kinds
-        ssd = self._engram_ssd
         if length <= _VERIFY_ROWS or engram_inputs is None:
             ssd = None
         with ssd.prefetch.forward() if ssd is not None else nullcontext():
@@ -426,7 +434,14 @@ class LanguageModel(nn.Module):
         return []
 
     def make_mtp_depth_controller(self, depth):
-        return AcceptanceDepthController(depth)
+        cfg = self.dfly.cfg
+        dfly21 = (
+            self.config.is_flash
+            and cfg.block_size == 8
+            and cfg.sample_from_anchor
+            and cfg.logit_correction
+        )
+        return AcceptanceDepthController(depth, lookahead=2 if dfly21 else 1)
 
     def dspark_append_context(self, hidden_rows, cache, **_):
         """DFly2 reads the target's caches directly; there is nothing to append."""

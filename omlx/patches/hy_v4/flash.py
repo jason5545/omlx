@@ -287,6 +287,27 @@ class _Table(nn.Module):
         )
 
 
+class DecodeLookups:
+    """Share one forward's Engram indices between eager reads and layer lookups."""
+
+    def __init__(self, layers, readers, ngrams):
+        self.rows = {
+            i: layers[i - 1].engram_layer.hash_rows(ngrams) for i in readers
+        }
+        self.readers = readers
+        mx.async_eval(list(self.rows.values()))
+
+    def take(self, layer_id, streams):
+        """Start every table at the first Engram layer, then reuse its row IDs."""
+        if self.readers is not None:
+            # start() reads the indices on the host. Submit the prefix before waiting.
+            mx.async_eval(streams)
+            for i, reader in self.readers.items():
+                reader.start(self.rows[i])
+            self.readers = None
+        return self.rows[layer_id]
+
+
 class Engram(nn.Module):
     """Hashed n-gram memory added to the hidden streams before attention.
 
@@ -374,18 +395,18 @@ class Engram(nn.Module):
         streams: mx.array,
         ngrams: mx.array,
         keep: mx.array,
-        rows: mx.array | None = None,
+        rows: mx.array | DecodeLookups | None = None,
     ) -> mx.array:
         dtype = streams.dtype
-        if rows is None:
+        if isinstance(rows, DecodeLookups):
+            rows = rows.take(self.layer_id, streams)
+        elif rows is None:
             rows = self.hash_rows(ngrams)
-        if streams.shape[0] == 1 and verify_dispatch.eligible(streams.shape[1]):
-            table = self.multi_head_embedding.embedding
-            if isinstance(table, DiskEngramEmbedding) and table._resident is None:
-                # Submit the IDs first so the host can read them as soon as
-                # they're ready, while the GPU starts the completed prefix.
-                mx.async_eval(rows)
-                mx.async_eval(streams)
+            if streams.shape[0] == 1 and verify_dispatch.eligible(streams.shape[1]):
+                table = self.multi_head_embedding.embedding
+                if isinstance(table, DiskEngramEmbedding) and table._resident is None:
+                    mx.async_eval(rows)
+                    mx.async_eval(streams)
         x = self.lookup(rows).astype(dtype)
         if rows.ndim == 2:
             x = x.reshape(*ngrams.shape[:2], self.num_heads, self.head_dim)
