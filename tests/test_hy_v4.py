@@ -8,6 +8,7 @@ import io
 import json
 import weakref
 import zlib
+from threading import get_ident
 
 import numpy as np
 import pytest
@@ -43,6 +44,7 @@ from omlx.patches.hy_v4 import (  # noqa: E402
     verify_dispatch,
 )
 from omlx.patches.hy_v4.config import VisionConfig  # noqa: E402
+from omlx.patches.hy_v4.engram_ssd import load as load_engram_ssd, plan_engram_ssd
 from omlx.patches.hy_v4.flash import CompressedIndexer, Engram  # noqa: E402
 from omlx.patches.hy_v4.language import set_dspark_verify_armed  # noqa: E402
 from omlx.patches.hy_v4.layers import Indexer  # noqa: E402
@@ -162,14 +164,12 @@ def _ids(seed, n=SEQ):
     return np.random.default_rng(seed).integers(10, VOCAB - 20, size=n)
 
 
-@pytest.mark.parametrize("affine", [False, True])
-def test_engram_ssd_matches_resident(tmp_path, monkeypatch, affine):
+@pytest.fixture(params=[False, True])
+def engram_models(tmp_path, monkeypatch, request):
     from mlx_vlm import utils
 
-    from omlx.patches.hy_v4 import apply_patch
-    from omlx.patches.hy_v4.engram_ssd import load, plan_engram_ssd
-
     apply_patch()
+    affine = request.param
     config = _flash_config()
     config["text_config"]["engram_n_embed_per_ngram"] = 64
     weights = dict(tree_flatten(_model(config).parameters()))
@@ -201,15 +201,60 @@ def test_engram_ssd_matches_resident(tmp_path, monkeypatch, affine):
     monkeypatch.setattr(utils, "load_image_processor", lambda *a, **k: None)
 
     resident, _ = utils.load(tmp_path)
-    expected = _run(resident, _ids(3), [24, 9, 7])
-    model, _ = load(tmp_path)
+    model, _ = load_engram_ssd(tmp_path)
     try:
-        params = dict(tree_flatten(model.parameters()))
-        skipped = plan_engram_ssd(tmp_path).skipped.values()
-        assert not any(k in params for keys in skipped for k in keys)
-        np.testing.assert_array_equal(expected, _run(model, _ids(3), [24, 9, 7]))
+        yield resident, model
     finally:
         model._omlx_engram_ssd.close()
+
+
+def test_engram_ssd_matches_resident(tmp_path, engram_models):
+    resident, model = engram_models
+    expected = _run(resident, _ids(3), [24, 9, 7])
+    params = dict(tree_flatten(model.parameters()))
+    skipped = plan_engram_ssd(tmp_path).skipped.values()
+    assert not any(k in params for keys in skipped for k in keys)
+    np.testing.assert_array_equal(expected, _run(model, _ids(3), [24, 9, 7]))
+
+
+def test_engram_prefetch_reads_once_across_chunks(engram_models, monkeypatch):
+    resident, model = engram_models
+    lm = model.language_model
+    tokens = np.tile(_ids(7, 5), 8)
+    expected = _run(resident, tokens, [20, 20])
+    ids = mx.array(tokens[None], dtype=mx.int32)
+    cache = model.make_cache()
+    reads = []
+    caller = get_ident()
+    readers = model._omlx_engram_ssd.readers
+    for layer, reader in readers.items():
+        def read(rows, layer=layer, original=reader._read_rows):
+            reads.append((layer, get_ident() != caller))
+            return original(rows)
+
+        monkeypatch.setattr(reader, "_read_rows", read)
+
+    first, second = ids[:, :20], ids[:, 20:]
+    lm.prefetch_engram(second, first, cache=cache)
+    a = lm(first, cache=cache).logits
+    mx.eval(a)
+    assert model._omlx_engram_ssd.prefetch.has_pending()
+    lm.prefetch_engram(ids[:, :0], second, cache=cache)
+    b = lm(second, cache=cache).logits
+    np.testing.assert_array_equal(mx.concatenate([a, b], axis=1)[0], expected)
+    assert reads == [(2, True), (5, True)] * 2
+    assert not model._omlx_engram_ssd.prefetch.has_pending()
+
+
+def test_engram_prefetch_rejects_another_requests_rows(engram_models):
+    resident, model = engram_models
+    lm = model.language_model
+    ids = mx.array(_ids(4)[None], dtype=mx.int32)
+    cache = model.make_cache()
+    lm.prefetch_engram(ids[:, 20:], ids[:, :20], cache=cache)
+    mx.eval(lm(ids[:, :20], cache=cache).logits)
+    other = _ids(8, 20)
+    np.testing.assert_array_equal(_run(model, other, [20]), _run(resident, other, [20]))
 
 
 def _run(model, ids, chunks):

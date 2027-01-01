@@ -365,9 +365,20 @@ class Engram(nn.Module):
         # A module call, so an oQ-quantized table dequantizes only these rows.
         return self.multi_head_embedding.embedding(rows)
 
-    def __call__(self, streams: mx.array, ngrams: mx.array, keep: mx.array) -> mx.array:
+    def prefill_rows(self, ngrams: mx.array) -> mx.array:
+        """Keep repeated tuples in order: the shared prefetcher deduplicates 3D IDs."""
+        return self.hash_rows(ngrams).flatten(0, 1)
+
+    def __call__(
+        self,
+        streams: mx.array,
+        ngrams: mx.array,
+        keep: mx.array,
+        rows: mx.array | None = None,
+    ) -> mx.array:
         dtype = streams.dtype
-        rows = self.hash_rows(ngrams)
+        if rows is None:
+            rows = self.hash_rows(ngrams)
         if streams.shape[0] == 1 and verify_dispatch.eligible(streams.shape[1]):
             table = self.multi_head_embedding.embedding
             if isinstance(table, DiskEngramEmbedding) and table._resident is None:
@@ -376,6 +387,8 @@ class Engram(nn.Module):
                 mx.async_eval(rows)
                 mx.async_eval(streams)
         x = self.lookup(rows).astype(dtype)
+        if rows.ndim == 2:
+            x = x.reshape(*ngrams.shape[:2], self.num_heads, self.head_dim)
         if self.fp8:
             x = fp8_round_trip(x)
         gains = mx.stack([n.weight for n in self.lookup_per_head_norms]).astype(

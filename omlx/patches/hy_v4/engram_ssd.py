@@ -11,6 +11,7 @@ from pathlib import Path
 from threading import Lock
 
 from ..deepseek_v41.residency import header_with_offset
+from ..deepseek_v41.storage import DiskEngramEmbedding, EngramPrefetch
 
 logger = logging.getLogger(__name__)
 
@@ -99,11 +100,17 @@ class _Load:
     def __init__(self, plan):
         self.plan = plan
         self.readers = {}
+        self.prefetch = EngramPrefetch()
+        self.next_rows = None
 
     def close(self):
-        for reader in self.readers.values():
-            reader.close()
-        self.readers.clear()
+        self.next_rows = None
+        try:
+            self.prefetch.close()
+        finally:
+            for reader in self.readers.values():
+                reader.close()
+            self.readers.clear()
 
 
 _current_load: ContextVar[_Load | None] = ContextVar(
@@ -118,8 +125,6 @@ def open_embedding(layer):
     state = _current_load.get()
     if state is None:
         return None
-    from ..deepseek_v41.storage import DiskEngramEmbedding
-
     table = state.plan.tables[layer]
     reader = DiskEngramEmbedding(
         table.weight_file,
@@ -190,6 +195,7 @@ def load(model_path, *, trust_remote_code=False, lazy=False):
     finally:
         _current_load.reset(token)
     model._omlx_engram_ssd = state
+    model.language_model.model._engram_ssd = state
     logger.info(
         "Hy4 Engram SSD offload: %d tables, %.2f GiB",
         len(state.readers),

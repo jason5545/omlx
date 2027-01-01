@@ -3,6 +3,7 @@
 
 from __future__ import annotations
 
+from contextlib import nullcontext
 from functools import partial
 from types import SimpleNamespace
 from typing import Any
@@ -24,6 +25,7 @@ from .config import TextConfig
 from .flash import Engram
 from .layers import (
     MLP,
+    _VERIFY_ROWS,
     Attention,
     HyperConnection,
     HyperHead,
@@ -162,6 +164,7 @@ class TextModel(nn.Module):
     def __init__(self, args: TextConfig):
         super().__init__()
         self.args = args
+        self._engram_ssd = None
         self.embed_tokens = nn.Embedding(args.vocab_size, args.hidden_size)
         self.layers = [DecoderLayer(args, i) for i in range(args.num_hidden_layers)]
         self.hc_head = HyperHead(args)
@@ -225,12 +228,37 @@ class TextModel(nn.Module):
                 return self.norm(self.hc_head(streams))
         prev_topk = None
         kinds = self.args.attention_kinds
-        for layer, c, kind in zip(self.layers, cache, kinds):
-            streams, topk = layer(
-                streams, masks.get(kind), c, prev_topk, engram_inputs, positions
-            )
-            if kind == "sparse":
-                prev_topk = topk
+        ssd = self._engram_ssd
+        if length <= _VERIFY_ROWS or engram_inputs is None:
+            ssd = None
+        with ssd.prefetch.forward() if ssd is not None else nullcontext():
+            if ssd is not None:
+                carry, ssd.next_rows = ssd.next_rows, None
+                rows = {
+                    i: self.layers[i - 1].engram_layer.prefill_rows(engram_inputs[0])
+                    for i in ssd.readers
+                }
+                mx.eval(list(rows.values()), [] if carry is None else carry)
+                pending = iter(rows)
+                first = next(pending)
+                ssd.prefetch.activate()
+                ssd.prefetch.submit(ssd.readers[first], rows[first])
+            for i, (layer, c, kind) in enumerate(zip(self.layers, cache, kinds), 1):
+                inputs = engram_inputs
+                if ssd is not None and i in rows:
+                    mx.async_eval(streams)
+                    inputs = (*engram_inputs, rows[i])
+                streams, topk = layer(
+                    streams, masks.get(kind), c, prev_topk, inputs, positions
+                )
+                if kind == "sparse":
+                    prev_topk = topk
+                if ssd is not None and i in rows:
+                    following = next(pending, None)
+                    if following is not None:
+                        ssd.prefetch.submit(ssd.readers[following], rows[following])
+        if ssd is not None and carry is not None:
+            ssd.prefetch.submit_carry(ssd.readers[first], carry)
         return self.norm(self.hc_head(streams))
 
 
@@ -557,6 +585,23 @@ class LanguageModel(nn.Module):
                 entries.append(KVCache())
             caches.append(CacheList(*entries))
         return caches
+
+    def prefetch_engram(self, next_ids, current_ids, cache=None):
+        """Prepare the next chunk's first table without advancing its slot history."""
+        ssd = self.model._engram_ssd
+        if ssd is None:
+            return
+        ssd.next_rows = None
+        if current_ids.shape[1] == 0:
+            ssd.prefetch.drain()
+            return
+        if min(current_ids.shape[1], next_ids.shape[1]) <= _VERIFY_ROWS:
+            return
+        width = self.config.engram_max_ngram_size - 1
+        ids = mx.concatenate([current_ids[:, -width:], next_ids], axis=1)
+        ngrams, _ = engram_inputs(ids, self.config, self.media_token_ids)
+        first = self.layers[next(iter(ssd.readers)) - 1].engram_layer
+        ssd.next_rows = first.prefill_rows(ngrams[:, width:])
 
     def _engram_inputs(
         self, ids: mx.array, cache, positions=None
