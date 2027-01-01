@@ -1218,6 +1218,8 @@ class ProcessMemoryEnforcer:
         if max_bytes <= 0:
             return 0
         used = self._hot_cache_used_bytes()
+        if used <= 0:
+            return 0
         return min(max_bytes, used + _HOT_CACHE_RESERVATION_SLACK_BYTES)
 
     def _scheduler_limit_bytes(
@@ -1960,6 +1962,7 @@ class ProcessMemoryEnforcer:
         target = soft
 
         async with self._engine_pool._lock:
+            self._engine_pool._drop_engram_codes()
             while self._current_usage_bytes() > target:
                 pending = self._engine_pool._find_pending_unload_ready_locked()
                 if pending is not None:

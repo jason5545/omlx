@@ -66,6 +66,12 @@
 
 追 upstream 時，conflict 只要守住上面幾塊，其餘一律取 upstream 版本。不要留下手動改 site-packages 的最終狀態。
 
+## 2027-01-01 upstream 合併記錄（0.8.10.dev2，53 個 commit）
+
+- 合併至 `5883092a`。SSD 快取可選擇無損壓縮，`zstandard` 移入必要依賴，須重建 Homebrew 環境。
+- 每個模型指定的併發上限優先。未指定時，單獨常駐的 OCR 至少可處理 8 個請求，與一般模型共存時沿用全域上限。PDF 路徑與排程器共用 `max_concurrent_requests_for`。
+- 排程器保留本地 tokenizer 複製方式，讓 MTP 使用同一份副本。預填充同時記錄峰值成長和起始記憶體池大小，KV 快取保留依可用空間分批擴充的判斷，改用上游共用的 `grow_kv_capacity`。
+
 ## 2026-12-30 upstream 合併記錄（0.8.10.dev1，79 個 commit）
 
 - 合併至 `c3cee66a`。上游在 `setup.py` 加入 `tensor_bytes.cpp`，要重建 Homebrew 環境。
