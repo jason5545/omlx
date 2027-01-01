@@ -35,6 +35,7 @@ from omlx.engine.vlm import (  # noqa: E402
     _count_image_tokens_real,
 )
 from omlx.models.vlm import VLMModelAdapter  # noqa: E402
+from omlx.patches.deepseek_v41 import storage
 from omlx.patches.hy_v4 import (  # noqa: E402
     apply_patch,
     exact,
@@ -257,6 +258,40 @@ def test_engram_prefetch_rejects_another_requests_rows(engram_models):
     np.testing.assert_array_equal(_run(model, other, [20]), _run(resident, other, [20]))
 
 
+def test_engram_decode_starts_all_tables_before_first_lookup(engram_models, monkeypatch):
+    resident, model = engram_models
+    tokens = _ids(11, n=15)
+    chunks = [1, 6, 8]
+    expected = _run(resident, tokens, chunks)
+    events = []
+    readers = model._omlx_engram_ssd.readers
+    original = Engram.lookup
+
+    def lookup(self, rows):
+        events.append(("lookup", self.layer_id))
+        return original(self, rows)
+
+    monkeypatch.setattr(Engram, "lookup", lookup)
+    for layer, reader in readers.items():
+        def start(rows, layer=layer, submit=reader.start):
+            events.append(("start", layer))
+            return submit(rows)
+
+        monkeypatch.setattr(reader, "start", start)
+
+    set_dspark_verify_armed(True)
+    try:
+        actual = _run(model, tokens, chunks)
+        np.testing.assert_array_equal(actual, expected)
+        assert events == [
+            ("start", 2), ("start", 5), ("lookup", 2), ("lookup", 5)
+        ] * len(chunks)
+        monkeypatch.setattr(storage, "_READ_ROWS", None)
+        np.testing.assert_array_equal(_run(model, tokens, chunks), expected)
+    finally:
+        set_dspark_verify_armed(False)
+
+
 def _run(model, ids, chunks):
     cache = model.make_cache()
     outs, start = [], 0
@@ -413,6 +448,24 @@ def _with_dfly21(config):
     )
 
 
+@pytest.mark.parametrize(
+    "config, expected",
+    [
+        (_with_dfly21(_flash_config()), [2, 3, 5, 5]),
+        (_with_dfly(_flash_config()), [1, 2, 3, 3]),
+    ],
+)
+def test_flash_adaptive_depth_after_rejections(config, expected):
+    lm = _model(config).language_model
+    lm.configure_mtp(True, 5)
+    controller = lm.make_mtp_depth_controller(lm._omlx_mtp_depth)
+    depths = []
+    for accepted in (0, 1, 3, 5):
+        controller.observe(controller.cur, accepted, 0)
+        depths.append(controller.cur)
+    assert depths == expected
+
+
 def _draft_block(lm, hidden, row, anchor, cache):
     block, _ = lm.dspark_forward(
         hidden[:, : row + 1], mx.array([int(anchor)]), cache, draft_length=3
@@ -473,6 +526,42 @@ def test_dfly_cycles_roll_back_to_the_accepted_prefix(kind):
         assert lm.mtp_partial_rollback(cache, accepted, 3)
         committed += accepted + 1
         row = accepted
+
+
+@pytest.mark.parametrize("rows", [16, 128])
+def test_wide_copy_rolls_back_to_the_accepted_prefix(rows):
+    cache_rollback.apply()
+    config = _with_dfly21(_flash_config())
+    config["text_config"].update(sliding_window=512, index_topk=128)
+    model = _model(config)
+    lm = model.language_model
+    lm.configure_mtp(True, 3)
+    prompt = 700
+    ids = mx.array(_ids(7, n=prompt + rows + 20)[None])
+    for accepted in (0, rows // 2, rows - 1):
+        cache = model.make_cache()
+        lm(ids[:, :prompt], cache=cache, skip_logits=True)
+        cache_rollback.set_undo_armed(True)
+        try:
+            wide = lm(ids[:, prompt : prompt + rows], cache=cache).logits
+            mx.eval(wide)
+        finally:
+            cache_rollback.set_undo_armed(False)
+        assert lm.mtp_partial_rollback(cache, accepted, rows - 1)
+
+        kept = prompt + accepted + 1
+        clean = model.make_cache()
+        lm(ids[:, :prompt], cache=clean, skip_logits=True)
+        serial = [
+            lm(ids[:, i : i + 1], cache=clean).logits for i in range(prompt, kept)
+        ]
+        want = mx.concatenate(serial, axis=1)
+        assert mx.allclose(wide[:, : accepted + 1], want, atol=2e-3).item()
+        for i in range(kept, kept + 20):
+            token = ids[:, i : i + 1]
+            after = lm(token, cache=cache).logits
+            expected = lm(token, cache=clean).logits
+            assert mx.allclose(after, expected, atol=2e-3).item()
 
 
 def _quantized_model(kind, bits, dfly=False, calm=False, dtype=mx.bfloat16):
@@ -990,6 +1079,29 @@ def test_concurrent_mtp_rows_verify_at_one_buffer_size(monkeypatch):
     _generate(model, [_ids(11, n=26), _ids(12, n=19)], 10, use_mtp=True)
     assert len(widths) > 4
     assert set(widths) == {768}
+
+
+def test_wide_copy_keeps_its_width_beside_another_request(monkeypatch):
+    assert apply_mlx_lm_mtp_patch()
+    model = _quantized_model("flash", None, dfly=True, calm=True, dtype=mx.float32)
+    prompts = [_ids(11, n=26), _ids(12, n=19)]
+    expected = [_generate(model, [p], 60, use_mtp=False)[0] for p in prompts]
+    copy = expected[0][:40]
+    widths = set()
+    verify = bg._run_verify_cycle
+
+    def proposed(self, limit, wide_limit=None):
+        return copy if self._ids[0] == prompts[0][0] else []
+
+    def tracked(row, state):
+        if state.batch_rows == 2 and state.copy_drafts:
+            widths.add(state.drafts.shape[0])
+        verify(row, state)
+
+    monkeypatch.setattr(bg._context_copy.ContextCopy, "propose", proposed)
+    monkeypatch.setattr(bg, "_run_verify_cycle", tracked)
+    assert _generate(model, prompts, 60, use_mtp=True) == expected
+    assert widths == {40}
 
 
 def _checkpoint(path, cfg, model):
